@@ -17,6 +17,10 @@ function makeTokensService() {
   return { isIssuedBeforeRevocation: jest.fn().mockResolvedValue(false) } as any;
 }
 
+function makeRedisService() {
+  return { getClient: jest.fn() } as any;
+}
+
 function makeServer() {
   const toEmit = { emit: jest.fn() };
   return {
@@ -47,7 +51,12 @@ describe('RealtimeGateway', () => {
   beforeEach(() => {
     prisma = makePrisma();
     server = makeServer();
-    gateway = new RealtimeGateway(prisma, makeJwtService(), makeTokensService());
+    gateway = new RealtimeGateway(
+      prisma,
+      makeJwtService(),
+      makeTokensService(),
+      makeRedisService(),
+    );
     gateway.server = server;
   });
 

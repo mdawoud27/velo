@@ -47,7 +47,7 @@ flowchart TD
   ScopedQuery --> PostgreSQL[(PostgreSQL, no row-level security)]
 ```
 
-Socket.IO authenticates connections with the WebSocket JWT guard and joins each authenticated connection to its personal user room. Org, team, and project room joins check the corresponding membership. The gateway currently uses the default in-process Socket.IO adapter, with no Redis adapter configured. With multiple application instances, room broadcasts and socket lookups do not reach sockets connected to other instances.
+Socket.IO authenticates connections with the WebSocket JWT guard and joins each authenticated connection to its personal user room. Org, team, and project room joins check the corresponding membership. The Redis adapter forwards room broadcasts and socket management requests across application instances. Each gateway uses dedicated Redis Pub/Sub connections created from the shared ioredis client.
 
 ## Production entrypoint decision
 
