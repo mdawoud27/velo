@@ -1,5 +1,5 @@
-import { BadRequestException } from '@nestjs/common';
-import { Plan } from '@prisma/client';
+import { BadRequestException, ForbiddenException } from '@nestjs/common';
+import { OrgRole, Plan } from '@prisma/client';
 import { BillingService } from './billing.service';
 import { createStripeClient, STRIPE_REQUEST_TIMEOUT_MS } from './billing.module';
 
@@ -45,6 +45,9 @@ function makePrisma() {
       findFirst: jest.fn(),
       update: jest.fn(),
     },
+    orgMember: {
+      findUnique: jest.fn(),
+    },
     stripeEvent: {
       findUnique: jest.fn(),
       create: jest.fn(),
@@ -80,9 +83,84 @@ describe('BillingService', () => {
     service = new BillingService(stripe, prisma, redis, makeConfig(), makeActivity(), makeLogger());
   });
 
+  describe('authorization', () => {
+    it('rejects checkout when org context is missing', async () => {
+      await expect(service.createCheckoutSession(undefined, Plan.PRO, 'u-1')).rejects.toThrow(
+        ForbiddenException,
+      );
+      expect(prisma.orgMember.findUnique).not.toHaveBeenCalled();
+    });
+
+    it('rejects checkout when actor is not a current org member', async () => {
+      prisma.orgMember.findUnique.mockResolvedValueOnce(null);
+
+      await expect(service.createCheckoutSession('org-1', Plan.PRO, 'u-1')).rejects.toThrow(
+        ForbiddenException,
+      );
+    });
+
+    it('rejects checkout when organization is deleted', async () => {
+      prisma.orgMember.findUnique.mockResolvedValueOnce({
+        role: OrgRole.OWNER,
+        org: { deletedAt: new Date() },
+        user: { deletedAt: null, bannedAt: null },
+      });
+
+      await expect(service.createCheckoutSession('org-1', Plan.PRO, 'u-1')).rejects.toThrow(
+        ForbiddenException,
+      );
+    });
+
+    it('rejects checkout for MEMBER and ADMIN roles', async () => {
+      prisma.orgMember.findUnique.mockResolvedValueOnce({
+        role: OrgRole.MEMBER,
+        org: { deletedAt: null },
+        user: { deletedAt: null, bannedAt: null },
+      });
+      await expect(service.createCheckoutSession('org-1', Plan.PRO, 'u-1')).rejects.toThrow(
+        ForbiddenException,
+      );
+
+      prisma.orgMember.findUnique.mockResolvedValueOnce({
+        role: OrgRole.ADMIN,
+        org: { deletedAt: null },
+        user: { deletedAt: null, bannedAt: null },
+      });
+      await expect(service.createCheckoutSession('org-1', Plan.PRO, 'u-1')).rejects.toThrow(
+        ForbiddenException,
+      );
+    });
+
+    it('rejects portal for non-OWNER role', async () => {
+      prisma.orgMember.findUnique.mockResolvedValueOnce({
+        role: OrgRole.ADMIN,
+        org: { deletedAt: null },
+        user: { deletedAt: null, bannedAt: null },
+      });
+
+      await expect(service.createPortalSession('org-1', 'u-1')).rejects.toThrow(ForbiddenException);
+    });
+
+    it('rejects subscription status for non-member', async () => {
+      prisma.orgMember.findUnique.mockResolvedValueOnce(null);
+
+      await expect(service.getSubscriptionStatus('org-1', 'u-1')).rejects.toThrow(
+        ForbiddenException,
+      );
+    });
+  });
+
   describe('createCheckoutSession', () => {
+    beforeEach(() => {
+      prisma.orgMember.findUnique.mockResolvedValue({
+        role: OrgRole.OWNER,
+        org: { deletedAt: null },
+        user: { deletedAt: null, bannedAt: null },
+      });
+    });
+
     it('throws BadRequestException for FREE plan', async () => {
-      await expect(service.createCheckoutSession('org-1', Plan.FREE)).rejects.toThrow(
+      await expect(service.createCheckoutSession('org-1', Plan.FREE, 'u-1')).rejects.toThrow(
         BadRequestException,
       );
     });
@@ -94,7 +172,7 @@ describe('BillingService', () => {
         stripeCustomerId: 'cus_123',
       });
 
-      await expect(service.createCheckoutSession('org-1', Plan.PRO)).rejects.toThrow(
+      await expect(service.createCheckoutSession('org-1', Plan.PRO, 'u-1')).rejects.toThrow(
         BadRequestException,
       );
     });
@@ -106,7 +184,7 @@ describe('BillingService', () => {
         stripeCustomerId: 'cus_123',
       });
 
-      const result = await service.createCheckoutSession('org-1', Plan.PRO);
+      const result = await service.createCheckoutSession('org-1', Plan.PRO, 'u-1');
 
       expect(result).toEqual({ url: 'https://checkout.stripe.com/pay/cs_123' });
       expect(stripe.checkout.sessions.create).toHaveBeenCalledWith(
@@ -119,13 +197,23 @@ describe('BillingService', () => {
   });
 
   describe('createPortalSession', () => {
+    beforeEach(() => {
+      prisma.orgMember.findUnique.mockResolvedValue({
+        role: OrgRole.OWNER,
+        org: { deletedAt: null },
+        user: { deletedAt: null, bannedAt: null },
+      });
+    });
+
     it('throws BadRequestException if org has no stripeCustomerId', async () => {
       prisma.organization.findUniqueOrThrow.mockResolvedValueOnce({
         id: 'org-1',
         stripeCustomerId: null,
       });
 
-      await expect(service.createPortalSession('org-1')).rejects.toThrow(BadRequestException);
+      await expect(service.createPortalSession('org-1', 'u-1')).rejects.toThrow(
+        BadRequestException,
+      );
     });
 
     it('creates a billing portal session and returns URL', async () => {
@@ -134,7 +222,7 @@ describe('BillingService', () => {
         stripeCustomerId: 'cus_123',
       });
 
-      const result = await service.createPortalSession('org-1');
+      const result = await service.createPortalSession('org-1', 'u-1');
 
       expect(result).toEqual({ url: 'https://billing.stripe.com/portal' });
       expect(stripe.billingPortal.sessions.create).toHaveBeenCalledWith({
@@ -145,14 +233,19 @@ describe('BillingService', () => {
   });
 
   describe('getSubscriptionStatus', () => {
-    it('returns org subscription status', async () => {
+    it('returns org subscription status for current org member', async () => {
+      prisma.orgMember.findUnique.mockResolvedValueOnce({
+        role: OrgRole.MEMBER,
+        org: { deletedAt: null },
+        user: { deletedAt: null, bannedAt: null },
+      });
       prisma.organization.findUniqueOrThrow.mockResolvedValueOnce({
         plan: Plan.PRO,
         stripeSubscriptionId: 'sub_123',
         stripeCurrentPeriodEnd: new Date('2026-12-31'),
       });
 
-      const result = await service.getSubscriptionStatus('org-1');
+      const result = await service.getSubscriptionStatus('org-1', 'u-1');
 
       expect(result).toEqual({
         plan: Plan.PRO,
