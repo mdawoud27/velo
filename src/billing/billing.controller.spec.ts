@@ -2,7 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { Plan } from '@prisma/client';
 import { BillingController } from './billing.controller';
 import { BillingService } from './billing.service';
-import { Reflector } from '@nestjs/core';
+import { BaseExceptionFilter, Reflector } from '@nestjs/core';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { RedisService } from 'src/redis/redis.service';
 
@@ -63,5 +63,28 @@ describe('BillingController', () => {
 
     expect(service.getSubscriptionStatus).toHaveBeenCalledWith('org-1');
     expect(result).toBe(status);
+  });
+
+  it('does not expose Stripe timeout details in the HTTP error response', async () => {
+    const providerError = new Error('Stripe timed out for secret key sk_test_private');
+    const response = {};
+    const reply = jest.fn();
+    const filter = new BaseExceptionFilter({
+      isHeadersSent: () => false,
+      reply,
+    } as any);
+    service.createCheckoutSession.mockRejectedValueOnce(providerError);
+
+    await expect(
+      controller.createCheckout({ plan: Plan.PRO }, { orgId: 'org-1' } as any),
+    ).rejects.toBe(providerError);
+    filter.catch(providerError, { getArgByIndex: () => response } as any);
+
+    expect(reply).toHaveBeenCalledWith(
+      response,
+      { statusCode: 500, message: 'Internal server error' },
+      500,
+    );
+    expect(JSON.stringify(reply.mock.calls[0][1])).not.toContain('sk_test_private');
   });
 });
