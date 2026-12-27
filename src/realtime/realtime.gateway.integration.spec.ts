@@ -114,7 +114,7 @@ describe('RealtimeGateway Redis adapter integration', () => {
   afterAll(async () => {
     clientB?.disconnect();
     await Promise.all([closeServer(ioA), closeServer(ioB)]);
-    await Promise.all([gatewayA?.onModuleDestroy(), gatewayB?.onModuleDestroy()]);
+    await Promise.all([gatewayA?.onApplicationShutdown(), gatewayB?.onApplicationShutdown()]);
     await Promise.all([baseRedisA?.quit(), baseRedisB?.quit()]);
   });
 

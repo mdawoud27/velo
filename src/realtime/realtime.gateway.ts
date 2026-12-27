@@ -7,7 +7,7 @@ import {
   OnGatewayDisconnect,
   WsException,
 } from '@nestjs/websockets';
-import { OnModuleDestroy, UseGuards, Logger, UsePipes, ValidationPipe } from '@nestjs/common';
+import { OnApplicationShutdown, UseGuards, Logger, UsePipes, ValidationPipe } from '@nestjs/common';
 import { Server } from 'socket.io';
 import { createAdapter } from '@socket.io/redis-adapter';
 import Redis from 'ioredis';
@@ -28,7 +28,7 @@ import { RedisService } from 'src/redis/redis.service';
 })
 @UseGuards(WsJwtGuard)
 export class RealtimeGateway
-  implements OnGatewayInit, OnGatewayConnection, OnGatewayDisconnect, OnModuleDestroy
+  implements OnGatewayInit, OnGatewayConnection, OnGatewayDisconnect, OnApplicationShutdown
 {
   @WebSocketServer() server: Server;
   private readonly logger = new Logger(RealtimeGateway.name);
@@ -57,8 +57,9 @@ export class RealtimeGateway
     this.logger.log('Realtime gateway initialized');
   }
 
-  async onModuleDestroy() {
-    await Promise.all(this.adapterClients.map((client) => client.quit()));
+  async onApplicationShutdown() {
+    const clients = this.adapterClients.splice(0);
+    await Promise.all(clients.map((client) => client.quit()));
   }
 
   async handleConnection(client: AuthenticatedSocket) {
