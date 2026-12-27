@@ -1,6 +1,7 @@
 import { BadRequestException } from '@nestjs/common';
 import { Plan } from '@prisma/client';
 import { BillingService } from './billing.service';
+import { createStripeClient, STRIPE_REQUEST_TIMEOUT_MS } from './billing.module';
 
 function makeConfig(configMap: Record<string, string> = {}) {
   const defaults = {
@@ -160,5 +161,15 @@ describe('BillingService', () => {
         isActive: true,
       });
     });
+  });
+});
+
+describe('Stripe client configuration', () => {
+  it('sets an explicit request timeout and disables retries', () => {
+    const config = makeConfig({ STRIPE_SECRET_KEY: 'sk_test_timeout' });
+    const stripe = createStripeClient(config);
+
+    expect(stripe.getApiField('timeout')).toBe(STRIPE_REQUEST_TIMEOUT_MS);
+    expect(stripe.getApiField('maxNetworkRetries')).toBe(0);
   });
 });
