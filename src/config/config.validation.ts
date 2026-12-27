@@ -29,11 +29,7 @@ export function validateConfig(config: Record<string, unknown>): Record<string, 
     }
   }
 
-  for (const key of [
-    'JWT_ACCESS_EXPIRES_IN',
-    'JWT_REFRESH_EXPIRES_IN',
-    'JWT_2FA_CHALLENGE_EXPIRES_IN',
-  ]) {
+  for (const key of ['JWT_ACCESS_EXPIRES_IN', 'JWT_REFRESH_EXPIRES_IN']) {
     const value = config[key];
     if (typeof value === 'string' && !CONFIG_DURATION_PATTERN.test(value.trim())) {
       errors.push(`${key} must be a duration in seconds or use s, m, h, d, or w`);
