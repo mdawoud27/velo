@@ -17,9 +17,34 @@ function makeTokensService() {
   return { isIssuedBeforeRevocation: jest.fn().mockResolvedValue(false) } as any;
 }
 
+function makeRedisClient() {
+  return {
+    on: jest.fn(),
+    off: jest.fn(),
+    psubscribe: jest.fn().mockResolvedValue(1),
+    subscribe: jest.fn().mockResolvedValue(3),
+    punsubscribe: jest.fn().mockResolvedValue(1),
+    unsubscribe: jest.fn().mockResolvedValue(3),
+    publish: jest.fn().mockResolvedValue(0),
+    quit: jest.fn().mockResolvedValue('OK'),
+  };
+}
+
+function makeRedisService(pubClient = makeRedisClient(), subClient = makeRedisClient()) {
+  const duplicate = jest.fn().mockReturnValueOnce(pubClient).mockReturnValueOnce(subClient);
+  return {
+    getClient: jest.fn().mockReturnValue({ duplicate }),
+    __pubClient: pubClient,
+    __subClient: subClient,
+    __duplicate: duplicate,
+  } as any;
+}
+
 function makeServer() {
   const toEmit = { emit: jest.fn() };
   return {
+    adapter: jest.fn(),
+    use: jest.fn(),
     to: jest.fn().mockReturnValue(toEmit),
     in: jest.fn().mockReturnValue({ fetchSockets: jest.fn().mockResolvedValue([]) }),
     __toEmit: toEmit,
@@ -43,12 +68,36 @@ describe('RealtimeGateway', () => {
   let gateway: RealtimeGateway;
   let prisma: ReturnType<typeof makePrisma>;
   let server: ReturnType<typeof makeServer>;
+  let redisService: ReturnType<typeof makeRedisService>;
 
   beforeEach(() => {
     prisma = makePrisma();
     server = makeServer();
-    gateway = new RealtimeGateway(prisma, makeJwtService(), makeTokensService());
+    redisService = makeRedisService();
+    gateway = new RealtimeGateway(prisma, makeJwtService(), makeTokensService(), redisService);
     gateway.server = server;
+  });
+
+  describe('lifecycle', () => {
+    it('afterInit attaches Redis adapter using dedicated duplicated clients', () => {
+      gateway.afterInit(server);
+
+      expect(redisService.__duplicate).toHaveBeenCalledTimes(2);
+      expect(redisService.__pubClient.on).toHaveBeenCalledWith('error', expect.any(Function));
+      expect(redisService.__subClient.on).toHaveBeenCalledWith('error', expect.any(Function));
+      expect(server.adapter).toHaveBeenCalledWith(expect.any(Function));
+      expect(server.use).toHaveBeenCalledWith(expect.any(Function));
+    });
+
+    it('onApplicationShutdown quits adapter clients once', async () => {
+      gateway.afterInit(server);
+
+      await gateway.onApplicationShutdown();
+      await gateway.onApplicationShutdown();
+
+      expect(redisService.__pubClient.quit).toHaveBeenCalledTimes(1);
+      expect(redisService.__subClient.quit).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe('handleConnection', () => {

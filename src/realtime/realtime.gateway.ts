@@ -7,8 +7,10 @@ import {
   OnGatewayDisconnect,
   WsException,
 } from '@nestjs/websockets';
-import { UseGuards, Logger, UsePipes, ValidationPipe } from '@nestjs/common';
+import { OnApplicationShutdown, UseGuards, Logger, UsePipes, ValidationPipe } from '@nestjs/common';
 import { Server } from 'socket.io';
+import { createAdapter } from '@socket.io/redis-adapter';
+import Redis from 'ioredis';
 import { WsJwtGuard } from 'src/auth/guards';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { JwtService } from '@nestjs/jwt';
@@ -19,26 +21,45 @@ import type { Comment } from '@prisma/client';
 import { TeamMemberEntity } from 'src/teams/entities';
 import { ProjectMemberEntity } from 'src/projects/entities';
 import { TokensService } from 'src/auth/tokens.service';
+import { RedisService } from 'src/redis/redis.service';
 
 @WebSocketGateway({
   cors: { origin: process.env.FRONTEND_URL || 'http://localhost:3000', credentials: true },
 })
 @UseGuards(WsJwtGuard)
-export class RealtimeGateway implements OnGatewayInit, OnGatewayConnection, OnGatewayDisconnect {
+export class RealtimeGateway
+  implements OnGatewayInit, OnGatewayConnection, OnGatewayDisconnect, OnApplicationShutdown
+{
   @WebSocketServer() server: Server;
   private readonly logger = new Logger(RealtimeGateway.name);
+  private readonly adapterClients: Redis[] = [];
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly jwtService: JwtService,
     private readonly tokensService: TokensService,
+    private readonly redis: RedisService,
   ) {}
 
   afterInit(server: Server) {
+    this.adapterClients.push(this.redis.getClient().duplicate());
+    this.adapterClients.push(this.redis.getClient().duplicate());
+    for (const client of this.adapterClients) {
+      client.on('error', (error) =>
+        this.logger.error(`Socket.IO Redis adapter connection error: ${error.message}`),
+      );
+    }
+    server.adapter(createAdapter(this.adapterClients[0], this.adapterClients[1]));
+
     server.use((socket: AuthenticatedSocket, next) => {
       void this.authenticateSocket(socket, next);
     });
     this.logger.log('Realtime gateway initialized');
+  }
+
+  async onApplicationShutdown() {
+    const clients = this.adapterClients.splice(0);
+    await Promise.all(clients.map((client) => client.quit()));
   }
 
   async handleConnection(client: AuthenticatedSocket) {
