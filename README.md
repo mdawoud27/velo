@@ -15,6 +15,10 @@ A multi-tenant project management API for organizations, teams, projects, and ta
 
 </div>
 
+## Architecture
+
+See [Architecture and verified baseline](./docs/arch-docs.md) for the current runtime architecture, request path, tenant boundary, production entrypoint decision, and local verification results.
+
 ## Features
 
 ### Authentication & Security
@@ -46,7 +50,7 @@ A multi-tenant project management API for organizations, teams, projects, and ta
 ### Real-Time
 
 - **Live Updates** - WebSocket-powered real-time notifications and events via Socket.IO
-- **Redis Adapter** - Scale WebSocket connections horizontally
+- **Socket.IO Rooms** - Authenticated user rooms and membership-checked organization, team, and project rooms; broadcasts are local to one application instance
 - **Personal Notification Channel** - Per-user room for push-style in-app notifications
 
 ### Comments & Discussions
@@ -120,7 +124,7 @@ A multi-tenant project management API for organizations, teams, projects, and ta
 ### Real-Time & Caching
 
 - **Socket.IO** - WebSocket server for real-time features
-- **Redis** - Pub/Sub for WebSocket scaling and caching
+- **Redis** - Sessions, caching, idempotency, and BullMQ; Socket.IO cross-instance room broadcasts are not configured
 
 ### Storage & Media
 
