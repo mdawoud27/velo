@@ -33,6 +33,7 @@ import { AiModule } from './ai/ai.module';
 import { ScheduleModule } from '@nestjs/schedule';
 import { AdminModule } from './admin/admin.module';
 import { ThrottlerModule, ThrottlerGuard } from '@nestjs/throttler';
+import { validateConfig } from './config/config.validation';
 
 @Module({
   imports: [
@@ -41,7 +42,7 @@ import { ThrottlerModule, ThrottlerGuard } from '@nestjs/throttler';
       exclude: ['/', '/index.html'],
     }),
     PrismaModule,
-    ConfigModule.forRoot({ isGlobal: true }),
+    ConfigModule.forRoot({ isGlobal: true, validate: validateConfig }),
     LoggerModule,
     RedisModule,
     HealthModule,
