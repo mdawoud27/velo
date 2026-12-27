@@ -5,6 +5,9 @@ import Groq from 'groq-sdk';
 import { AiSuggestDto, AiSuggestionDto } from './dtos';
 import { PROMPTS } from './constants';
 
+// Bound both the initial request and the lifetime of a streamed response.
+const GROQ_REQUEST_TIMEOUT_MS = 15_000;
+
 @Injectable()
 export class AiService {
   private readonly groq: Groq;
@@ -22,21 +25,31 @@ export class AiService {
     const systemPrompt = PROMPTS[dto.mode ?? 'task_breakdown'];
 
     let completion: Awaited<ReturnType<typeof this.groq.chat.completions.create>>;
+    const controller = new AbortController();
+    const timeout = setTimeout(
+      () => controller.abort(new Error('Groq request timed out')),
+      GROQ_REQUEST_TIMEOUT_MS,
+    );
 
     try {
-      completion = await this.groq.chat.completions.create({
-        model: this.model,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: dto.context },
-        ],
-        response_format: { type: 'json_object' },
-        temperature: 0.4, // lower = more consistent JSON structure
-        max_tokens: 1024,
-      });
+      completion = await this.groq.chat.completions.create(
+        {
+          model: this.model,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: dto.context },
+          ],
+          response_format: { type: 'json_object' },
+          temperature: 0.4, // lower = more consistent JSON structure
+          max_tokens: 1024,
+        },
+        { signal: controller.signal, maxRetries: 0 },
+      );
     } catch (err) {
       this.logger.error('Groq API error (sync)', err);
       throw new BadGatewayException('AI service is temporarily unavailable');
+    } finally {
+      clearTimeout(timeout);
     }
 
     const raw = completion.choices[0]?.message?.content;
@@ -58,22 +71,33 @@ export class AiService {
 
     return new Observable((subscriber) => {
       let aborted = false;
+      let timedOut = false;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => {
+        timedOut = true;
+        controller.abort(new Error('Groq request timed out'));
+      }, GROQ_REQUEST_TIMEOUT_MS);
 
       void (async () => {
         let stream: Awaited<ReturnType<typeof this.groq.chat.completions.create>>;
 
         try {
-          stream = await this.groq.chat.completions.create({
-            model: this.model,
-            messages: [
-              { role: 'system', content: systemPrompt },
-              { role: 'user', content: dto.context },
-            ],
-            stream: true,
-            temperature: 0.4,
-            max_tokens: 1024,
-          });
+          stream = await this.groq.chat.completions.create(
+            {
+              model: this.model,
+              messages: [
+                { role: 'system', content: systemPrompt },
+                { role: 'user', content: dto.context },
+              ],
+              stream: true,
+              temperature: 0.4,
+              max_tokens: 1024,
+            },
+            { signal: controller.signal, maxRetries: 0 },
+          );
         } catch (err) {
+          clearTimeout(timeout);
+          if (aborted) return;
           this.logger.error('Groq API error (stream init)', err);
           subscriber.error(new BadGatewayException('AI service is temporarily unavailable'));
           return;
@@ -93,16 +117,29 @@ export class AiService {
               subscriber.next({ data: '[DONE]' } as MessageEvent);
             }
           }
+          if (timedOut) {
+            subscriber.error(new BadGatewayException('AI service is temporarily unavailable'));
+            return;
+          }
           subscriber.complete();
         } catch (err) {
+          if (aborted) return;
           this.logger.error('Groq stream error', err);
-          subscriber.error(new BadGatewayException('AI stream interrupted'));
+          subscriber.error(
+            new BadGatewayException(
+              timedOut ? 'AI service is temporarily unavailable' : 'AI stream interrupted',
+            ),
+          );
+        } finally {
+          clearTimeout(timeout);
         }
       })();
 
       // Cleanup when the client disconnects mid-stream
       return () => {
         aborted = true;
+        clearTimeout(timeout);
+        controller.abort();
       };
     });
   }
