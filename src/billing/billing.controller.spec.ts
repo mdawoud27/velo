@@ -35,18 +35,21 @@ describe('BillingController', () => {
   it('createCheckout delegates to billingService', async () => {
     service.createCheckoutSession.mockResolvedValueOnce({ url: 'https://checkout.stripe.com' });
 
-    const result = await controller.createCheckout({ plan: Plan.PRO }, { orgId: 'org-1' } as any);
+    const result = await controller.createCheckout({ plan: Plan.PRO }, {
+      orgId: 'org-1',
+      sub: 'u-1',
+    } as any);
 
-    expect(service.createCheckoutSession).toHaveBeenCalledWith('org-1', Plan.PRO);
+    expect(service.createCheckoutSession).toHaveBeenCalledWith('org-1', Plan.PRO, 'u-1');
     expect(result).toEqual({ url: 'https://checkout.stripe.com' });
   });
 
   it('createPortal delegates to billingService', async () => {
     service.createPortalSession.mockResolvedValueOnce({ url: 'https://portal.stripe.com' });
 
-    const result = await controller.createPortal({ orgId: 'org-1' } as any);
+    const result = await controller.createPortal({ orgId: 'org-1', sub: 'u-1' } as any);
 
-    expect(service.createPortalSession).toHaveBeenCalledWith('org-1');
+    expect(service.createPortalSession).toHaveBeenCalledWith('org-1', 'u-1');
     expect(result).toEqual({ url: 'https://portal.stripe.com' });
   });
 
@@ -59,9 +62,9 @@ describe('BillingController', () => {
     };
     service.getSubscriptionStatus.mockResolvedValueOnce(status);
 
-    const result = await controller.getSubscription({ orgId: 'org-1' } as any);
+    const result = await controller.getSubscription({ orgId: 'org-1', sub: 'u-1' } as any);
 
-    expect(service.getSubscriptionStatus).toHaveBeenCalledWith('org-1');
+    expect(service.getSubscriptionStatus).toHaveBeenCalledWith('org-1', 'u-1');
     expect(result).toBe(status);
   });
 
@@ -76,7 +79,7 @@ describe('BillingController', () => {
     service.createCheckoutSession.mockRejectedValueOnce(providerError);
 
     await expect(
-      controller.createCheckout({ plan: Plan.PRO }, { orgId: 'org-1' } as any),
+      controller.createCheckout({ plan: Plan.PRO }, { orgId: 'org-1', sub: 'u-1' } as any),
     ).rejects.toBe(providerError);
     filter.catch(providerError, { getArgByIndex: () => response } as any);
 

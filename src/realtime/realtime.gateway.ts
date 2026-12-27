@@ -93,7 +93,12 @@ export class RealtimeGateway
   @SubscribeMessage('leave:org')
   @UsePipes(new ValidationPipe())
   async handleLeaveOrg(client: AuthenticatedSocket, data: JoinOrgDto) {
-    await client.leave(`org:${data.orgId}`);
+    const room = `org:${data.orgId}`;
+    const left = client.rooms.has(room);
+    if (left) {
+      await client.leave(room);
+    }
+    client.emit('left', { scope: 'org', orgId: data.orgId, left });
   }
 
   @SubscribeMessage('join:team')
@@ -107,16 +112,22 @@ export class RealtimeGateway
   @SubscribeMessage('leave:team')
   @UsePipes(new ValidationPipe())
   async handleLeaveTeam(client: AuthenticatedSocket, data: JoinTeamDto) {
-    await client.leave(`team:${data.teamId}`);
+    const room = `team:${data.teamId}`;
+    const left = client.rooms.has(room);
+    if (left) {
+      await client.leave(room);
+    }
+    client.emit('left', { scope: 'team', teamId: data.teamId, left });
   }
 
   @SubscribeMessage('join:project')
   @UsePipes(new ValidationPipe())
   async handleJoinProject(client: AuthenticatedSocket, data: JoinProjectDto) {
     await this.assertProjectMembership(client.data.user.sub, data.projectId);
-    await client.join(`project:${data.projectId}`);
+    const room = `project:${data.projectId}`;
+    await client.join(room);
 
-    client.to(`project:${data.projectId}`).emit('user:joined', {
+    client.to(room).emit('user:joined', {
       userId: client.data.user.sub,
     });
     client.emit('joined', { scope: 'project', projectId: data.projectId });
@@ -125,10 +136,15 @@ export class RealtimeGateway
   @SubscribeMessage('leave:project')
   @UsePipes(new ValidationPipe())
   async handleLeaveProject(client: AuthenticatedSocket, data: JoinProjectDto) {
-    await client.leave(`project:${data.projectId}`);
-    client.to(`project:${data.projectId}`).emit('user:left', {
-      userId: client.data.user.sub,
-    });
+    const room = `project:${data.projectId}`;
+    const left = client.rooms.has(room);
+    if (left) {
+      await client.leave(room);
+      client.to(room).emit('user:left', {
+        userId: client.data.user.sub,
+      });
+    }
+    client.emit('left', { scope: 'project', projectId: data.projectId, left });
   }
 
   // emit methods
@@ -216,8 +232,9 @@ export class RealtimeGateway
 
   // membership checks
   private async assertOrgMembership(userId: string, orgId: string): Promise<void> {
-    const membership = await this.prisma.orgMember.findUnique({
-      where: { userId_orgId: { userId, orgId } },
+    const membership = await this.prisma.orgMember.findFirst({
+      where: { userId, orgId, org: { deletedAt: null } },
+      select: { id: true },
     });
     if (!membership) {
       throw new WsException('You are not a member of this organization');
@@ -225,8 +242,19 @@ export class RealtimeGateway
   }
 
   private async assertTeamMembership(userId: string, teamId: string): Promise<void> {
-    const membership = await this.prisma.teamMember.findUnique({
-      where: { userId_teamId: { userId, teamId } },
+    const membership = await this.prisma.teamMember.findFirst({
+      where: {
+        userId,
+        teamId,
+        team: {
+          deletedAt: null,
+          org: {
+            deletedAt: null,
+            members: { some: { userId } },
+          },
+        },
+      },
+      select: { id: true },
     });
     if (!membership) {
       throw new WsException('You are not a member of this team');
@@ -234,8 +262,22 @@ export class RealtimeGateway
   }
 
   private async assertProjectMembership(userId: string, projectId: string): Promise<void> {
-    const membership = await this.prisma.projectMember.findUnique({
-      where: { userId_projectId: { userId, projectId } },
+    const membership = await this.prisma.projectMember.findFirst({
+      where: {
+        userId,
+        projectId,
+        project: {
+          deletedAt: null,
+          team: {
+            deletedAt: null,
+            org: {
+              deletedAt: null,
+              members: { some: { userId } },
+            },
+          },
+        },
+      },
+      select: { id: true },
     });
     if (!membership) {
       throw new WsException('You are not a member of this project');

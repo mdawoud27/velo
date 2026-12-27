@@ -65,9 +65,9 @@ describe('RealtimeGateway Redis adapter integration', () => {
     await Promise.all([waitForReady(baseRedisA), waitForReady(baseRedisB)]);
 
     const prisma = {
-      orgMember: { findUnique: jest.fn() },
-      teamMember: { findUnique: jest.fn() },
-      projectMember: { findUnique: jest.fn().mockResolvedValue({ userId: 'remote-user' }) },
+      orgMember: { findFirst: jest.fn() },
+      teamMember: { findFirst: jest.fn() },
+      projectMember: { findFirst: jest.fn().mockResolvedValue({ id: 'pm-1' }) },
     } as any;
     const jwtService = {
       verify: jest.fn((token: string) => ({ sub: token, iat: 1 }) as JwtPayload & { iat: number }),

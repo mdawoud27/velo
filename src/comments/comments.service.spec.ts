@@ -1,3 +1,4 @@
+import { ForbiddenException } from '@nestjs/common';
 import { OrgRole, ProjectStatus } from '@prisma/client';
 import { CommentsService } from './comments.service';
 
@@ -89,6 +90,18 @@ describe('CommentsService', () => {
 
       expect(result.id).toBe('c-1');
       expect(result.body).toBe('Great progress');
+    });
+
+    it('rejects comment creation when org membership is revoked even if projectMember exists', async () => {
+      prisma.organization.findUnique.mockResolvedValueOnce({ id: 'org-1', deletedAt: null });
+      prisma.user.findUnique.mockResolvedValueOnce({ id: 'u-1', bannedAt: null, deletedAt: null });
+      prisma.orgMember.findUnique.mockResolvedValueOnce(null);
+      prisma.projectMember.findUnique.mockResolvedValueOnce({ userId: 'u-1', projectId: 'proj-1' });
+
+      await expect(
+        service.createComment('org-1', 'team-1', 'proj-1', 't-1', { body: 'Hi' }, 'u-1'),
+      ).rejects.toThrow(ForbiddenException);
+      expect(prisma.projectMember.findUnique).not.toHaveBeenCalled();
     });
   });
 });

@@ -5,6 +5,7 @@ import { tap } from 'rxjs/operators';
 import { RedisService } from 'src/redis/redis.service';
 import { CACHE_TTL_KEY, CACHE_TAGS_KEY, CACHE_INDEX_PREFIX, CacheTags } from '../constants';
 import { AuthedRequest, CacheTagsResolver } from '../types';
+import { buildScopedCacheKey } from '../utils';
 
 @Injectable()
 export class CacheInterceptor implements NestInterceptor {
@@ -31,7 +32,10 @@ export class CacheInterceptor implements NestInterceptor {
       return next.handle();
     }
 
-    const cacheKey = this.buildCacheKey(request);
+    const cacheKey = buildScopedCacheKey(request);
+    if (!cacheKey) {
+      return next.handle();
+    }
 
     const cached = await this.redis.get(cacheKey);
     if (cached) {
@@ -57,13 +61,8 @@ export class CacheInterceptor implements NestInterceptor {
     );
   }
 
-  private buildCacheKey(request: AuthedRequest): string {
-    const userId = request.user?.sub ?? 'guest';
-    return `cache:${userId}:${request.method}:${request.originalUrl}`;
-  }
-
   private resolveTags(request: AuthedRequest, resolver?: CacheTagsResolver): string[] {
-    const userId = request.user?.sub ?? 'guest';
+    const userId = request.user!.sub;
     const baseTag = CacheTags.user(userId);
 
     if (!resolver) {

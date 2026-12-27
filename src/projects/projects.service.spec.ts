@@ -1,4 +1,6 @@
-import { OrgRole, ProjectStatus } from '@prisma/client';
+import { ForbiddenException } from '@nestjs/common';
+import { OrgRole, ProjectStatus, TeamRole } from '@prisma/client';
+import { ResourceNotFoundException } from 'src/common/exceptions';
 import { ProjectsService } from './projects.service';
 
 function makePrisma() {
@@ -122,6 +124,56 @@ describe('ProjectsService', () => {
 
       expect(result.id).toBe('p-1');
       expect(result.name).toBe('Website Redesign');
+    });
+
+    it('rejects project creation when org membership is revoked even if teamMember LEAD exists', async () => {
+      prisma.organization.findUnique.mockResolvedValueOnce({ id: 'org-1', deletedAt: null });
+      prisma.user.findUnique.mockResolvedValueOnce({ id: 'u-1', bannedAt: null, deletedAt: null });
+      prisma.team.findFirst.mockResolvedValueOnce({ id: 'team-1', orgId: 'org-1' });
+      prisma.orgMember.findUnique.mockResolvedValueOnce(null);
+      prisma.teamMember.findUnique.mockResolvedValueOnce({
+        userId: 'u-1',
+        teamId: 'team-1',
+        role: TeamRole.LEAD,
+      });
+
+      await expect(
+        service.createProject('org-1', 'team-1', { name: 'Website Redesign' }, 'u-1'),
+      ).rejects.toThrow(ForbiddenException);
+      expect(prisma.teamMember.findUnique).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('updateProjectStatus', () => {
+    it('checks org/team ownership before assertProjectWritable', async () => {
+      prisma.organization.findUnique.mockResolvedValueOnce({ id: 'org-1', deletedAt: null });
+      prisma.user.findUnique.mockResolvedValueOnce({ id: 'u-1', bannedAt: null, deletedAt: null });
+      prisma.team.findFirst.mockResolvedValueOnce({ id: 'team-1', orgId: 'org-1' });
+      prisma.orgMember.findUnique.mockResolvedValueOnce({
+        userId: 'u-1',
+        orgId: 'org-1',
+        role: OrgRole.OWNER,
+      });
+      prisma.project.findFirst.mockResolvedValueOnce(null);
+
+      await expect(
+        service.updateProjectStatus(
+          'foreign-proj',
+          'team-1',
+          'org-1',
+          { status: ProjectStatus.ARCHIVED },
+          'u-1',
+        ),
+      ).rejects.toThrow(ResourceNotFoundException);
+      expect(prisma.project.findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            id: 'foreign-proj',
+            teamId: 'team-1',
+            team: { orgId: 'org-1', deletedAt: null },
+          }),
+        }),
+      );
     });
   });
 });

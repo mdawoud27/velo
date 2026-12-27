@@ -285,10 +285,10 @@ export class CommentsService {
     const orgMembership = await this.prisma.orgMember.findUnique({
       where: { userId_orgId: { userId: actorId, orgId } },
     });
-    if (
-      orgMembership &&
-      (orgMembership.role === OrgRole.OWNER || orgMembership.role === OrgRole.ADMIN)
-    ) {
+    if (!orgMembership) {
+      throw new ForbiddenException('You are not a member of this organization');
+    }
+    if (orgMembership.role === OrgRole.OWNER || orgMembership.role === OrgRole.ADMIN) {
       return;
     }
 

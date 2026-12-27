@@ -164,9 +164,9 @@ export class ProjectsService {
     actorId: string,
   ) {
     await this.assertActorCanManageProjects(orgId, teamId, actorId);
-    await assertProjectWritable(this.prisma, projectId);
 
     const project = await this.getProjectOrThrow(projectId, teamId, orgId);
+    await assertProjectWritable(this.prisma, projectId);
 
     if (project.status === dto.status) {
       throw new ConflictException(`Project is already ${dto.status.toLowerCase()}`);
@@ -249,9 +249,9 @@ export class ProjectsService {
     actorId: string,
   ) {
     await this.assertActorCanManageProjects(orgId, teamId, actorId);
-    await assertProjectWritable(this.prisma, projectId);
 
     const project = await this.getProjectOrThrow(projectId, teamId, orgId);
+    await assertProjectWritable(this.prisma, projectId);
     await this.findActiveUser(dto.userId);
 
     const teamMembership = await this.prisma.teamMember.findUnique({
@@ -354,9 +354,9 @@ export class ProjectsService {
     actorId: string,
   ) {
     await this.assertActorCanManageProjects(orgId, teamId, actorId);
-    await assertProjectWritable(this.prisma, projectId);
 
     const project = await this.getProjectOrThrow(projectId, teamId, orgId);
+    await assertProjectWritable(this.prisma, projectId);
 
     let deletedMember: ProjectMember;
     try {
@@ -529,10 +529,10 @@ export class ProjectsService {
     const orgMembership = await this.prisma.orgMember.findUnique({
       where: { userId_orgId: { userId: actorId, orgId } },
     });
-    if (
-      orgMembership &&
-      (orgMembership.role === OrgRole.OWNER || orgMembership.role === OrgRole.ADMIN)
-    ) {
+    if (!orgMembership) {
+      throw new ForbiddenException('You are not a member of this organization');
+    }
+    if (orgMembership.role === OrgRole.OWNER || orgMembership.role === OrgRole.ADMIN) {
       return;
     }
 

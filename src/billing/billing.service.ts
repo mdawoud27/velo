@@ -1,17 +1,18 @@
 import {
   BadRequestException,
+  ForbiddenException,
   Inject,
   Injectable,
   InternalServerErrorException,
 } from '@nestjs/common';
-import { Plan } from '@prisma/client';
+import { OrgRole, Plan } from '@prisma/client';
 import { LoggerService } from 'src/logger/logger.service';
 import Stripe from 'stripe';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { RedisService } from 'src/redis/redis.service';
 import { ConfigService } from '@nestjs/config';
 import { ActivityService } from 'src/activity/activity.service';
-import { STRIPE_CLIENT } from './constants';
+import { BILLING_MANAGE_ROLES, STRIPE_CLIENT } from './constants';
 
 @Injectable()
 export class BillingService {
@@ -31,7 +32,13 @@ export class BillingService {
     };
   }
 
-  async createCheckoutSession(orgId: string, plan: Plan): Promise<{ url: string }> {
+  async createCheckoutSession(
+    orgId: string | undefined,
+    plan: Plan,
+    actorId: string,
+  ): Promise<{ url: string }> {
+    const verifiedOrgId = await this.assertOrgBillingAccess(orgId, actorId, BILLING_MANAGE_ROLES);
+
     if (plan === Plan.FREE) {
       throw new BadRequestException('Cannot create a checkout session for the FREE plan');
     }
@@ -45,14 +52,14 @@ export class BillingService {
       throw new BadRequestException(`No price configured for plan: ${plan}`);
     }
 
-    const org = await this.prisma.organization.findUniqueOrThrow({ where: { id: orgId } });
+    const org = await this.prisma.organization.findUniqueOrThrow({ where: { id: verifiedOrgId } });
 
     if (org.plan === plan) {
       throw new BadRequestException(`Organization is already on the ${plan} plan`);
     }
 
     // Lazy Stripe customer creation
-    const customerId = org.stripeCustomerId ?? (await this.getOrCreateCustomer(orgId, org));
+    const customerId = org.stripeCustomerId ?? (await this.getOrCreateCustomer(verifiedOrgId, org));
 
     const session = await this.stripe.checkout.sessions.create({
       customer: customerId,
@@ -60,9 +67,9 @@ export class BillingService {
       line_items: [{ price: priceId, quantity: 1 }],
       success_url: `${this.config.getOrThrow('FRONTEND_URL')}/billing/success?session_id={CHECKOUT_SESSION_ID}`,
       cancel_url: `${this.config.getOrThrow('FRONTEND_URL')}/billing/cancelled`,
-      metadata: { orgId },
+      metadata: { orgId: verifiedOrgId },
       subscription_data: {
-        metadata: { orgId }, // also on the subscription for lookup via subscription.updated
+        metadata: { orgId: verifiedOrgId }, // also on the subscription for lookup via subscription.updated
       },
     });
 
@@ -73,8 +80,9 @@ export class BillingService {
     return { url: session.url };
   }
 
-  async createPortalSession(orgId: string): Promise<{ url: string }> {
-    const org = await this.prisma.organization.findUniqueOrThrow({ where: { id: orgId } });
+  async createPortalSession(orgId: string | undefined, actorId: string): Promise<{ url: string }> {
+    const verifiedOrgId = await this.assertOrgBillingAccess(orgId, actorId, BILLING_MANAGE_ROLES);
+    const org = await this.prisma.organization.findUniqueOrThrow({ where: { id: verifiedOrgId } });
 
     if (!org.stripeCustomerId) {
       throw new BadRequestException('No billing account found. Start a subscription first.');
@@ -88,9 +96,10 @@ export class BillingService {
     return { url: session.url };
   }
 
-  async getSubscriptionStatus(orgId: string) {
+  async getSubscriptionStatus(orgId: string | undefined, actorId: string) {
+    const verifiedOrgId = await this.assertOrgBillingAccess(orgId, actorId);
     const org = await this.prisma.organization.findUniqueOrThrow({
-      where: { id: orgId },
+      where: { id: verifiedOrgId },
       select: {
         plan: true,
         stripeSubscriptionId: true,
@@ -325,5 +334,39 @@ export class BillingService {
     } finally {
       await this.redis.releaseLock(lockKey, locked);
     }
+  }
+
+  private async assertOrgBillingAccess(
+    orgId: string | undefined,
+    actorId: string,
+    requiredRoles?: readonly OrgRole[],
+  ): Promise<string> {
+    if (!orgId) {
+      throw new ForbiddenException('Organization context is required');
+    }
+
+    const membership = await this.prisma.orgMember.findUnique({
+      where: { userId_orgId: { userId: actorId, orgId } },
+      select: {
+        role: true,
+        org: { select: { deletedAt: true } },
+        user: { select: { deletedAt: true, bannedAt: true } },
+      },
+    });
+
+    if (
+      !membership ||
+      membership.org.deletedAt ||
+      membership.user.deletedAt ||
+      membership.user.bannedAt
+    ) {
+      throw new ForbiddenException('You are not a member of this organization');
+    }
+
+    if (requiredRoles && !requiredRoles.includes(membership.role)) {
+      throw new ForbiddenException('You do not have permission to manage billing');
+    }
+
+    return orgId;
   }
 }

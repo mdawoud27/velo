@@ -29,7 +29,7 @@ export class BillingController {
   @ApiDataResponse(CheckoutResponseDto, 'Returns the Stripe hosted checkout URL')
   @ApiErrorResponses(400, 401, 403)
   createCheckout(@Body() dto: CreateCheckoutDto, @CurrentUser() user: JwtPayload) {
-    return this.billingService.createCheckoutSession(user.orgId!, dto.plan);
+    return this.billingService.createCheckoutSession(user.orgId, dto.plan, user.sub);
   }
 
   @Post('portal')
@@ -39,7 +39,7 @@ export class BillingController {
   @ApiDataResponse(CheckoutResponseDto, 'Returns the Stripe portal URL')
   @ApiErrorResponses(400, 401, 403)
   createPortal(@CurrentUser() user: JwtPayload) {
-    return this.billingService.createPortalSession(user.orgId!);
+    return this.billingService.createPortalSession(user.orgId, user.sub);
   }
 
   @Get('subscription')
@@ -49,7 +49,7 @@ export class BillingController {
   @ApiDataResponse(SubscriptionStatusDto)
   @ApiErrorResponses(401, 403, 404)
   getSubscription(@CurrentUser() user: JwtPayload) {
-    return this.billingService.getSubscriptionStatus(user.orgId!);
+    return this.billingService.getSubscriptionStatus(user.orgId, user.sub);
   }
 
   @Public()

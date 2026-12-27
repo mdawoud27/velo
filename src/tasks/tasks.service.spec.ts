@@ -1,3 +1,4 @@
+import { ForbiddenException } from '@nestjs/common';
 import { OrgRole, ProjectStatus, TaskStatus } from '@prisma/client';
 import { TasksService } from './tasks.service';
 
@@ -116,6 +117,18 @@ describe('TasksService', () => {
 
       expect(result.id).toBe('task-1');
       expect(result.title).toBe('Fix Bug');
+    });
+
+    it('rejects task creation when org membership is revoked even if projectMember exists', async () => {
+      prisma.organization.findUnique.mockResolvedValueOnce({ id: 'org-1', deletedAt: null });
+      prisma.user.findUnique.mockResolvedValueOnce({ id: 'u-1', bannedAt: null, deletedAt: null });
+      prisma.orgMember.findUnique.mockResolvedValueOnce(null);
+      prisma.projectMember.findUnique.mockResolvedValueOnce({ userId: 'u-1', projectId: 'proj-1' });
+
+      await expect(
+        service.createTask('org-1', 'team-1', 'proj-1', { title: 'Fix Bug' }, 'u-1'),
+      ).rejects.toThrow(ForbiddenException);
+      expect(prisma.projectMember.findUnique).not.toHaveBeenCalled();
     });
   });
 });

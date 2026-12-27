@@ -9,6 +9,7 @@ import { RedisService } from 'src/redis/redis.service';
 describe('ProjectsController', () => {
   let controller: ProjectsController;
   let service: jest.Mocked<ProjectsService>;
+  let exportQueue: { getJobStatus: jest.Mock };
 
   beforeEach(async () => {
     const mockService = {
@@ -24,12 +25,13 @@ describe('ProjectsController', () => {
       getBoard: jest.fn(),
       getSummary: jest.fn(),
     };
+    exportQueue = { getJobStatus: jest.fn() };
 
     const module: TestingModule = await Test.createTestingModule({
       controllers: [ProjectsController],
       providers: [
         { provide: ProjectsService, useValue: mockService },
-        { provide: ExportQueueService, useValue: {} },
+        { provide: ExportQueueService, useValue: exportQueue },
         { provide: Reflector, useValue: {} },
         { provide: PrismaService, useValue: {} },
         { provide: RedisService, useValue: {} },
@@ -49,5 +51,16 @@ describe('ProjectsController', () => {
 
     expect(service.createProject).toHaveBeenCalledWith('org-1', 'team-1', dto, 'u-1');
     expect(result).toBe(mockProj);
+  });
+
+  it('getExportStatus verifies org/team/project access before polling job status', async () => {
+    service.getProject.mockResolvedValueOnce({ id: 'p-1' } as any);
+    exportQueue.getJobStatus.mockResolvedValueOnce({ jobId: 'job-1', status: 'completed' });
+
+    const result = await controller.getExportStatus('org-1', 'team-1', 'p-1', 'job-1', 'u-1');
+
+    expect(service.getProject).toHaveBeenCalledWith('p-1', 'team-1', 'org-1', 'u-1');
+    expect(exportQueue.getJobStatus).toHaveBeenCalledWith('job-1', 'p-1', 'u-1');
+    expect(result).toEqual({ jobId: 'job-1', status: 'completed' });
   });
 });
