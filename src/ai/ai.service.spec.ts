@@ -66,6 +66,7 @@ describe('AiService', () => {
 
         await rejection;
         expect(create.mock.calls[0][1].signal.aborted).toBe(true);
+        expect(create.mock.calls[0][1].maxRetries).toBe(0);
       } finally {
         jest.useRealTimers();
       }
@@ -108,8 +109,8 @@ describe('AiService', () => {
         Promise.resolve({
           [Symbol.asyncIterator]: () => ({
             next: () =>
-              new Promise((_resolve, reject) => {
-                options.signal.addEventListener('abort', () => reject(options.signal.reason), {
+              new Promise((resolve) => {
+                options.signal.addEventListener('abort', () => resolve({ done: true }), {
                   once: true,
                 });
               }),
@@ -128,6 +129,7 @@ describe('AiService', () => {
 
         expect(streamError).toBeInstanceOf(BadGatewayException);
         expect(create.mock.calls[0][1].signal.aborted).toBe(true);
+        expect(create.mock.calls[0][1].maxRetries).toBe(0);
       } finally {
         jest.useRealTimers();
       }

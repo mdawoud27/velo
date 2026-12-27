@@ -43,7 +43,7 @@ export class AiService {
           temperature: 0.4, // lower = more consistent JSON structure
           max_tokens: 1024,
         },
-        { signal: controller.signal },
+        { signal: controller.signal, maxRetries: 0 },
       );
     } catch (err) {
       this.logger.error('Groq API error (sync)', err);
@@ -93,7 +93,7 @@ export class AiService {
               temperature: 0.4,
               max_tokens: 1024,
             },
-            { signal: controller.signal },
+            { signal: controller.signal, maxRetries: 0 },
           );
         } catch (err) {
           clearTimeout(timeout);
@@ -116,6 +116,10 @@ export class AiService {
             if (chunk.choices[0]?.finish_reason === 'stop') {
               subscriber.next({ data: '[DONE]' } as MessageEvent);
             }
+          }
+          if (timedOut) {
+            subscriber.error(new BadGatewayException('AI service is temporarily unavailable'));
+            return;
           }
           subscriber.complete();
         } catch (err) {
