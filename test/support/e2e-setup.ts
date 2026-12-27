@@ -60,6 +60,41 @@ class MockRedis extends EventEmitter {
     return 'redis_version:7.0.0\r\nserver:standalone\r\n';
   }
 
+  async psubscribe(...patterns: string[]) {
+    return patterns.length;
+  }
+
+  async subscribe(channels: string | string[]) {
+    return Array.isArray(channels) ? channels.length : 1;
+  }
+
+  async publish(channel: string, message: string) {
+    void channel;
+    void message;
+    return 0;
+  }
+
+  async punsubscribe(...patterns: string[]) {
+    return patterns.length;
+  }
+
+  async unsubscribe(channels?: string | string[]) {
+    return Array.isArray(channels) ? channels.length : channels ? 1 : 0;
+  }
+
+  send_command(
+    command: string,
+    args: string[],
+    callback?: (err: Error | null, result: unknown) => void,
+  ) {
+    const result = command.toUpperCase() === 'PUBSUB' ? [args[1] ?? '', 1] : null;
+    if (callback) {
+      process.nextTick(() => callback(null, result));
+      return;
+    }
+    return Promise.resolve(result);
+  }
+
   async get(key: string) {
     return this.store.get(key) ?? null;
   }
