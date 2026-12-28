@@ -86,22 +86,133 @@ A connection joins its personal `user:{userId}` room on connect. Org, team, and 
 
 The gateway runs the official `@socket.io/redis-adapter` on two dedicated Pub/Sub connections duplicated from the shared ioredis client, closed on application shutdown. Room broadcasts, remote socket lookups, and room evictions therefore reach sockets connected to any instance. Membership removal enqueues an eviction job that calls `evictFromRoom`, which uses `fetchSockets()` and so depends on the adapter to reach the socket on another instance.
 
-See [`decisions/0001-socketio-redis-adapter.md`](./decisions/0001-socketio-redis-adapter.md) for the adapter decision, its test evidence, and the delivery guarantees, and [`decisions/0002-tenant-authorization.md`](./decisions/0002-tenant-authorization.md) for the authorization decision.
+## Decision: share Socket.IO rooms across instances with the Redis adapter
+
+### Context
+
+The API runs more than one instance behind the load balancer, and Socket.IO rooms carry board updates and notifications. `RealtimeGateway` emits to `user:{userId}`, `org:{orgId}`, `team:{teamId}`, and `project:{projectId}` rooms, and the realtime eviction job removes a user from a room after a membership change.
+
+Before this change the gateway used the default in-process Socket.IO adapter. Room membership lived only in the memory of the instance that accepted the socket, which produced two failures:
+
+- `server.to('project:X').emit(...)` reached only the sockets connected to the instance that handled the write. A client connected to another instance received nothing.
+- `server.in('user:X').fetchSockets()` returned only local sockets, so `disconnectUser` and `evictFromRoom` could not reach a socket connected elsewhere. The eviction queue job completed while the removed member kept receiving room events.
+
+No automated test covered cross-instance delivery, so CI could not see the gap.
+
+### Decision
+
+Configure the official `@socket.io/redis-adapter` on the gateway:
+
+- `afterInit` duplicates the shared ioredis client twice and installs `createAdapter(pubClient, subClient)` on the server. Two connections are required because a subscribed Redis connection cannot run normal commands.
+- Each adapter connection logs its own `error` events through the Nest logger, so a failing adapter connection is visible without crashing the process.
+- `onApplicationShutdown` quits both duplicated clients, so a rolling restart does not leak Redis connections.
+
+The change is additive. Room names, event names, membership checks, and the gateway API are unchanged; only the transport that carries a room broadcast between instances changed.
+
+### Why this fixes the event loss
+
+With the adapter installed, `server.to(room).emit()` publishes to a Redis Pub/Sub channel that every instance subscribes to, and each instance delivers the event to its own sockets in that room. `fetchSockets()` and `server.in(room)` are answered by every instance, so eviction and force-disconnect reach the socket wherever it is connected.
+
+`client.rooms` is still local to the socket's own instance, which is why the leave handlers check it before calling `leave` and report what happened in the `left` acknowledgement.
+
+### Test evidence
+
+`src/realtime/realtime.gateway.integration.spec.ts`, added by this change, starts two gateway instances on two HTTP servers, each with its own Redis client. A Socket.IO client connects to instance B and joins `project:project-1` through `handleJoinProject`. From instance A the test then asserts:
+
+1. `gatewayA.emitTaskCreated('project-1', ...)` is received by the client on instance B as `task:created`.
+2. `ioA.in('project:project-1').fetchSockets()` contains the socket connected to instance B.
+3. `gatewayA.evictFromRoom('remote-user', 'project:project-1', ...)` reaches that remote socket with `access-revoked`, and `ioA.in('project:project-1').fetchSockets()` is then empty.
+
+| Check | Before | After |
+| --- | --- | --- |
+| Cross-instance room broadcast | No test; the default in-process adapter cannot deliver it | Covered and passing: the client on instance B receives the event emitted on instance A |
+| Cross-instance socket lookup | No test; `fetchSockets()` saw local sockets only | Covered and passing: instance A sees the socket connected to instance B |
+| Cross-instance room eviction | No test; eviction reached local sockets only | Covered and passing: the remote socket receives `access-revoked` and leaves the room |
+| Realtime suites | Gateway unit spec only | 2 suites and 6 tests after the adapter change; 2 suites and 13 tests after the tenant authorization change |
+| Full unit run | 74 suites and 350 tests (baseline below) | 75 suites and 351 tests after the adapter change; 75 suites and 374 tests after the tenant authorization change |
+| Production cross-instance delivery rate | Not measured | Not measured |
+
+The `unit-tests` job in [`.github/workflows/code-quality-workflow.yaml`](../.github/workflows/code-quality-workflow.yaml) runs a `redis:7-alpine` service container so this spec runs in CI. The [Code Style & Quality Checks run on `dev` at `71b8ea6`](https://github.com/mdawoud27/velo/actions/runs/52152776282) completed with all four jobs green, `Unit Tests & Coverage` included.
+
+### Consequences
+
+- Redis becomes a hard dependency of realtime fan-out. An instance that loses Redis keeps serving HTTP but stops receiving events published by other instances.
+- Each room broadcast costs one Redis publish, and each `fetchSockets()` call is a cross-instance request that can time out.
+- The adapter is configured against the single `REDIS_URL` connection. Redis Cluster and Sentinel are not configured, and the gateway passes no adapter options.
+- Two additional Redis connections per instance are held for the process lifetime.
+
+### Delivery guarantees and remaining best-effort behavior
+
+Guaranteed, and covered by the test above: a room broadcast issued on one instance is delivered to sockets in that room on every instance connected to the same Redis.
+
+Not guaranteed:
+
+- **Delivery.** Room events are fire-and-forget emits with no queue, no acknowledgement, and no replay. A socket that is disconnected, reconnecting, or attached to an instance partitioned from Redis at publish time does not receive the event.
+- **Ordering.** Redis Pub/Sub preserves order per publisher connection, but the gateway does not order events across instances or rooms and sends no sequence numbers.
+- **Durability.** There is no event log. A missed event is recoverable only by refetching through the REST API.
+- **Eviction timing.** Eviction runs through the BullMQ realtime-eviction queue with 3 attempts and exponential backoff from 2 seconds, so a removed member can keep receiving room events until the job runs.
+- **Adapter failures.** Adapter connection errors are logged only; there is no retry policy beyond the ioredis defaults and no alert.
+- **Production delivery rate.** Not measured.
+
+## Decision: enforce tenant authorization in the request path, the cache, and the socket gateway
+
+### Context
+
+Organizations own teams, teams own projects, projects own tasks, and membership records connect users to each level. PostgreSQL row-level security is not configured, so isolation depends entirely on application checks. Before this change, four gaps were open:
+
+1. **The role shortcut could fall through.** `assertActorCanManageProjects`, `assertActorCanManageTasks`, and `assertActorCanManageComments` read the org membership as `if (orgMembership && (role === OWNER || role === ADMIN)) return;`. A caller with no org membership did not fail there; the code continued to the team-lead and project-member fallbacks, so a caller outside the organization could pass if a lower-level membership row existed.
+2. **The writable check ran before tenant resolution.** `updateProjectStatus`, `addMember`, and `removeMember` called `assertProjectWritable(prisma, projectId)` before `getProjectOrThrow(projectId, teamId, orgId)`. `assertProjectWritable` looks a project up by id alone, so a foreign project id was answered (archived or missing) before the tenant-scoped lookup ran.
+3. **Billing trusted the token.** `BillingController` passed `user.orgId!` straight through. Any authenticated user carrying an `orgId` claim could open a checkout or portal session for that organization, and a token without `orgId` hit a non-null assertion instead of a denial.
+4. **Cache keys were per-user but not per-tenant.** `CacheInterceptor` keyed on `cache:{userId}:{method}:{url}`. The interceptor runs before the service's membership checks, so the tenant context of a cached response was not part of its identity.
+
+`ProjectsController.getExportStatus` also polled the export queue with only the project id and the user id, without verifying org, team, or project access.
+
+### Decision
+
+Tenant checks stay in the application, in the layer that owns the resource, and every entry point that can return tenant data runs the same checks.
+
+- **Services** (`projects`, `tasks`, `comments`) require a current `orgMember` row before the role shortcut; a missing membership throws `ForbiddenException`. `OWNER` and `ADMIN` then pass, otherwise a `LEAD` team membership, otherwise an explicit project membership.
+- **Tenant-scoped resolution before state checks.** `getProjectOrThrow(projectId, teamId, orgId)` runs first; `assertProjectWritable`, which resolves by id only, runs after it.
+- **Billing.** `BILLING_MANAGE_ROLES = [OrgRole.OWNER]` lives in `billing.constants.ts`. `BillingService.assertOrgBillingAccess` rejects a missing org context, verifies the actor's `orgMember` row, and rejects a deleted organization, a deleted user, or a banned user. Checkout and portal require `OWNER`; subscription status requires membership only.
+- **Cache.** `buildScopedCacheKey` builds `cache:{userId}:{orgScope}:{method}:{url}`, where `orgScope` is the path `orgId`, then the token's `orgId`, then `no-org`. It returns `null`, and the interceptor skips caching, when the request has no `user.sub`.
+- **Socket gateway.** `assertOrgMembership`, `assertTeamMembership`, and `assertProjectMembership` query the non-deleted org, team, and project chain with a current `orgMember` row, replacing the previous `findUnique` on the membership key alone.
+- **Export status.** `ProjectsController.getExportStatus` calls `projectsService.getProject(...)` before polling the job.
+
+### Evidence
+
+`test/authorization.e2e-spec.ts` seeds two complete tenants per case and asserts 403 or 404 for a member of Org A against Org B: team list and create, team read (including a mismatched `orgA`/`teamB` path), team update and delete, project list, project read, update, status change, `export/status`, task create, read, update and delete, and comment read and create. It also covers billing: a `MEMBER`, an `ADMIN`, an outsider, and a token without `orgId` all get 403 on checkout and portal; the outsider and the token without `orgId` get 403 on subscription status; a `MEMBER` gets 200 on subscription status.
+
+Unit specs cover the gateway membership queries (`realtime.gateway.spec.ts`), the cache key shape (`cache.utils.spec.ts`), the interceptor's skip path (`cache.interceptor.spec.ts`), and the billing role rules (`billing.service.spec.ts`).
+
+Results after the change: 75 suites and 374 tests passed with `pnpm exec jest --runInBand`, the two realtime suites were re-verified at 2 suites and 13 tests, and `pnpm build`, `pnpm lint:check`, and `pnpm format:check` passed. The e2e suite ran in CI because local PostgreSQL was unavailable in that environment: the [Code Style & Quality Checks run on `dev` at `71b8ea6`](https://github.com/mdawoud27/velo/actions/runs/52152776282) completed with the `E2E Tests` job green.
+
+### Consequences
+
+- The org membership lookup already existed in these paths; the change is that a missing membership now throws instead of falling through, so the common path costs no extra query.
+- Cached responses written before the key change use the old shape and are never read again; they expire with their TTL.
+- `RolesGuard` compares the path `orgId` with the token's `orgId` and checks `orgRole` from the token, so the database membership check in the service is what applies a role change immediately. A token minted before a demotion keeps its claim until the access token expires (15 minutes).
+
+### Remaining best-effort behavior
+
+- **Cache-before-check window.** The cache interceptor runs before the service membership check, so a cached GET can be served to a user whose membership just changed, until the relevant tag is invalidated or the TTL expires (15 to 60 seconds per handler). Team member removal invalidates the team and user tags; there is no organization-member removal endpoint that would need the same treatment.
+- **Socket eviction is asynchronous.** A removed team or project member keeps the room subscription until the eviction job runs (3 attempts, exponential backoff from 2 seconds).
+- **No database-level enforcement.** There is no row-level security, so a query written outside these helpers is not constrained by the database.
+- **Not measured.** Production authorization error rate is not measured.
 
 ## Verification after the adapter and tenant changes
 
-Recorded on the pull requests that shipped the changes:
+Recorded on `dev` after both changes landed:
 
-| Check | Result | Source |
-| --- | --- | --- |
-| `pnpm exec jest --runInBand` | 75 suites and 374 tests passed | PR [#338](https://github.com/mdawoud27/velo/pull/338) |
-| Realtime suites (`realtime.gateway.spec.ts`, `realtime.gateway.integration.spec.ts`) | 2 suites and 13 tests passed | PR [#338](https://github.com/mdawoud27/velo/pull/338) |
-| Cross-instance room broadcast, remote socket lookup, remote eviction | Passing integration spec against Redis | [`src/realtime/realtime.gateway.integration.spec.ts`](../src/realtime/realtime.gateway.integration.spec.ts) |
-| `test/authorization.e2e-spec.ts` cross-tenant matrix | Passing in the CI `E2E Tests` job; local PostgreSQL was unavailable on the author's machine | [CI run on dev at `71b8ea6`](https://github.com/mdawoud27/velo/actions/runs/52152776282) |
-| `pnpm build`, `pnpm lint:check`, `pnpm format:check` | Passed | PR [#337](https://github.com/mdawoud27/velo/pull/337), PR [#338](https://github.com/mdawoud27/velo/pull/338) |
-| CI `Code Style & Quality Checks` on `dev` at `71b8ea6` | Formatting, linting, unit tests, and e2e tests all succeeded | [CI run](https://github.com/mdawoud27/velo/actions/runs/52152776282) |
-| Production cross-instance delivery rate | Not measured | - |
-| Production authorization error rate | Not measured | - |
+| Check | Result |
+| --- | --- |
+| `pnpm exec jest --runInBand` | 75 suites and 374 tests passed |
+| Realtime suites (`realtime.gateway.spec.ts`, `realtime.gateway.integration.spec.ts`) | 2 suites and 13 tests passed |
+| Cross-instance room broadcast, remote socket lookup, remote eviction | Passing integration spec against Redis, [`src/realtime/realtime.gateway.integration.spec.ts`](../src/realtime/realtime.gateway.integration.spec.ts) |
+| `test/authorization.e2e-spec.ts` cross-tenant matrix | Passing in the CI `E2E Tests` job; local PostgreSQL was unavailable on the author's machine |
+| `pnpm build`, `pnpm lint:check`, `pnpm format:check` | Passed |
+| CI `Code Style & Quality Checks` on [`dev` at `71b8ea6`](https://github.com/mdawoud27/velo/actions/runs/52152776282) | Formatting, linting, unit tests, and e2e tests all succeeded; all four jobs green |
+| Production cross-instance delivery rate | Not measured |
+| Production authorization error rate | Not measured |
 
 ## Production entrypoint decision
 

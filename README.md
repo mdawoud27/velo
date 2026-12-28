@@ -48,7 +48,7 @@ Organizations own teams, teams own projects, projects own tasks. PostgreSQL row-
 - **Tenant-Scoped Cache Keys** - Cached responses are keyed by user and organization scope, so one member's cached response is never served to another
 - **Tenant-Checked Socket Rooms** - Room joins run the same membership chain as HTTP requests before a socket can receive organization, team, or project events
 
-How these rules are applied, and what remains best-effort, is in [`docs/arch-docs.md`](./docs/arch-docs.md) and [`docs/decisions/`](./docs/decisions).
+How these rules are applied, and what remains best-effort, is in [`docs/arch-docs.md`](./docs/arch-docs.md).
 
 ### Projects & Tasks
 
@@ -303,7 +303,7 @@ main (production) ← dev (staging) ← feat/<name> | fix/<name> | refactor/<nam
 
 - `main` and `dev` are protected: no force-pushes, no merge commits. History stays linear.
 - Commits follow [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`).
-- Every PR against `main`/`dev` runs lint, format, and validation checks in CI, plus gets its own scratch database branch for the lifetime of the PR.
+- Every pull request against `main`/`dev` runs lint, format, and validation checks in CI, plus gets its own scratch database branch for the lifetime of the pull request.
 
 Full guide: [`docs/github-flow.md`](./docs/github-flow.md)
 
