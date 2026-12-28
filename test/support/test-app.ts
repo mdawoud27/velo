@@ -2,6 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import {
   ClassSerializerInterceptor,
   INestApplication,
+  NestApplicationOptions,
   UnprocessableEntityException,
   ValidationPipe,
 } from '@nestjs/common';
@@ -29,7 +30,9 @@ import { MailService } from 'src/mail/mail.service';
 import { ActivityService } from 'src/activity/activity.service';
 import { NotificationsService } from 'src/notifications/notifications.service';
 
-export async function createTestApp(): Promise<INestApplication> {
+export async function createTestApp(
+  options: NestApplicationOptions = {},
+): Promise<INestApplication> {
   const moduleFixture: TestingModule = await Test.createTestingModule({
     imports: [AppModule],
   })
@@ -116,7 +119,7 @@ export async function createTestApp(): Promise<INestApplication> {
     .useValue({})
     .compile();
 
-  const app = moduleFixture.createNestApplication();
+  const app = moduleFixture.createNestApplication(options);
 
   const redisService = app.get(RedisService);
   const store = new RedisSessionStore(redisService);
