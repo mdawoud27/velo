@@ -4,11 +4,13 @@
 
 ## Docs Index
 
-| File                                 | What it covers                                                                                                                                      |
-| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`erd-docs.md`](./erd-docs.md)       | Entity Relationship Diagram, all 15 entities, their fields, relationships, cascade rules, and a ready-to-use Miro diagram prompt                    |
-| [`schema-docs.md`](./schema-docs.md) | Full Prisma schema, every model with annotated fields, enums, index strategy, Redis key patterns, and migration commands                            |
-| [`api-docs.md`](./api-docs.md)       | REST API reference, all endpoints grouped by module with request/response shapes, auth requirements, WebSocket events, and the authorization matrix |
+| File                                 | What it covers                                                                                                                    |
+| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------- |
+| [`erd-docs.md`](./erd-docs.md)       | Entity Relationship Diagram, all 15 entities, their fields, relationships, cascade rules, and a ready-to-use Miro diagram prompt  |
+| [`schema-docs.md`](./schema-docs.md) | Full Prisma schema, every model with annotated fields, enums, index strategy, Redis key patterns, and migration commands          |
+| [`api-docs.md`](./api-docs.md)       | REST API reference, all endpoints grouped by module with request/response shapes, auth requirements, error codes, and rate limits |
+| [`arch-docs.md`](./arch-docs.md)     | Runtime architecture, request-path and tenant-boundary diagrams, the real-time room model, and the verification baseline          |
+| [`decisions/`](./decisions)          | Decision notes: the shared Socket.IO Redis adapter and tenant authorization enforcement                                           |
 
 ## System Overview
 
@@ -26,7 +28,7 @@ Organization
 **Cross-cutting services:**
 
 - **Auth**: JWT (access 15min, refresh 7d), Google OAuth, email verification, password reset. All token state in Redis, no token columns on the `User` model.
-- **Real-time**: Socket.IO with Redis adapter. Project rooms for board updates, personal `user:{id}` rooms for notifications.
+- **Real-time**: Socket.IO with the Redis adapter, so room broadcasts, socket lookups, and evictions reach every instance. Org, team, and project rooms are membership-checked; personal `user:{id}` rooms carry notifications.
 - **Background jobs**: BullMQ queues for email delivery, Excel export, and scheduled cron jobs (due-date reminders, subscription expiry warnings).
 - **Billing**: Stripe Checkout, webhook handling, idempotent plan upgrades/downgrades via `StripeEvent` PK deduplication.
 - **AI**: Groq SDK for task suggestions, streamed via SSE. Per-user rate limit: 10 requests/hour via Redis counter.
