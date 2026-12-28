@@ -56,6 +56,9 @@ model Organization {
   stripeCustomerId       String?   @unique
   stripeSubscriptionId   String?   @unique
   stripeCurrentPeriodEnd DateTime?
+  // Highest Stripe event.created (seconds since epoch, as a timestamp) applied to this org.
+  // Webhook writes older than this value are skipped so late deliveries cannot regress state.
+  stripeLastEventCreated DateTime?
   createdAt              DateTime  @default(now())
   updatedAt              DateTime  @updatedAt
   deletedAt              DateTime?

@@ -10,6 +10,7 @@ export class OrgEntity implements Organization {
   @Exclude() stripeCustomerId: string | null;
   @Exclude() stripeSubscriptionId: string | null;
   @Exclude() stripeCurrentPeriodEnd: Date | null;
+  @Exclude() stripeLastEventCreated: Date | null;
   createdAt: Date;
   updatedAt: Date;
   @Exclude() deletedAt: Date | null;
