@@ -4,13 +4,12 @@
 
 ## Docs Index
 
-| File                                 | What it covers                                                                                                                    |
-| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------- |
-| [`erd-docs.md`](./erd-docs.md)       | Entity Relationship Diagram, all 15 entities, their fields, relationships, cascade rules, and a ready-to-use Miro diagram prompt  |
-| [`schema-docs.md`](./schema-docs.md) | Full Prisma schema, every model with annotated fields, enums, index strategy, Redis key patterns, and migration commands          |
-| [`api-docs.md`](./api-docs.md)       | REST API reference, all endpoints grouped by module with request/response shapes, auth requirements, error codes, and rate limits |
-| [`arch-docs.md`](./arch-docs.md)     | Runtime architecture, request-path and tenant-boundary diagrams, the real-time room model, and the verification baseline          |
-| [`decisions/`](./decisions)          | Decision notes: the shared Socket.IO Redis adapter and tenant authorization enforcement                                           |
+| File                                 | What it covers                                                                                                                                                           |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [`erd-docs.md`](./erd-docs.md)       | Entity Relationship Diagram, all 15 entities, their fields, relationships, cascade rules, and a ready-to-use Miro diagram prompt                                         |
+| [`schema-docs.md`](./schema-docs.md) | Full Prisma schema, every model with annotated fields, enums, index strategy, Redis key patterns, and migration commands                                                 |
+| [`api-docs.md`](./api-docs.md)       | REST API reference, all endpoints grouped by module with request/response shapes, auth requirements, error codes, and rate limits                                        |
+| [`arch-docs.md`](./arch-docs.md)     | Runtime architecture, request-path and tenant-boundary diagrams, the real-time room model, the adapter and tenant authorization decisions, and the verification baseline |
 
 ## System Overview
 
