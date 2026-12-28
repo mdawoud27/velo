@@ -2,6 +2,7 @@ import { UnrecoverableError } from 'bullmq';
 import { ExportProcessor } from './export.processor';
 import { ExportJobType } from '../constants/constants';
 import { SideEffectClaimService } from '../services/side-effect-claim.service';
+import { makeClaimLogger, makeClaimPrisma } from '../../../test/support/side-effect-claim.fake';
 
 // We mock the heavy utils so the processor tests stay unit-level
 jest.mock('../utils', () => ({
@@ -60,38 +61,6 @@ function makeMailer() {
   return { sendReportEmail: jest.fn().mockResolvedValue(undefined) } as any;
 }
 
-function makeLogger() {
-  return { log: jest.fn(), debug: jest.fn(), warn: jest.fn(), error: jest.fn() } as any;
-}
-
-/** In-memory stand-in for the SideEffectClaim table. */
-function makePrismaClaims() {
-  const rows = new Map<string, string | null>();
-  return {
-    rows,
-    sideEffectClaim: {
-      create: async ({ data }: { data: { key: string } }) => {
-        if (rows.has(data.key)) {
-          throw Object.assign(new Error('Unique constraint failed'), { code: 'P2002' });
-        }
-        rows.set(data.key, null);
-        return { key: data.key };
-      },
-      update: async ({ where, data }: { where: { key: string }; data: { result: string } }) => {
-        rows.set(where.key, data.result);
-        return { key: where.key };
-      },
-      findUnique: async ({ where }: { where: { key: string } }) =>
-        rows.has(where.key) ? { key: where.key, result: rows.get(where.key) } : null,
-      deleteMany: async ({ where }: { where: { key: { in: string[] } } }) => {
-        let count = 0;
-        for (const key of where.key.in) if (rows.delete(key)) count += 1;
-        return { count };
-      },
-    },
-  } as any;
-}
-
 function makeJob(name: string, data: any, id = 'job-1') {
   return {
     id,
@@ -101,26 +70,39 @@ function makeJob(name: string, data: any, id = 'job-1') {
   } as any;
 }
 
+const weeklyData = {
+  orgId: 'o-1',
+  ownerEmail: 'o@a.com',
+  ownerName: 'Owner',
+  orgName: 'Acme',
+  period: 'weekly-2026-12-28',
+};
+
 describe('ExportProcessor', () => {
   let processor: ExportProcessor;
   let prisma: ReturnType<typeof makePrisma>;
   let cloudinary: ReturnType<typeof makeCloudinary>;
   let mailer: ReturnType<typeof makeMailer>;
-  let claimsPrisma: ReturnType<typeof makePrismaClaims>;
+  let claimsPrisma: ReturnType<typeof makeClaimPrisma>;
   let claims: SideEffectClaimService;
 
   beforeEach(() => {
     prisma = makePrisma();
     cloudinary = makeCloudinary();
     mailer = makeMailer();
-    claimsPrisma = makePrismaClaims();
-    claims = new SideEffectClaimService(claimsPrisma, makeLogger());
-    processor = new ExportProcessor(prisma, cloudinary, mailer, makeLogger(), claims);
+    claimsPrisma = makeClaimPrisma();
+    claims = new SideEffectClaimService(claimsPrisma, makeClaimLogger());
+    processor = new ExportProcessor(prisma, cloudinary, mailer, makeClaimLogger(), claims);
   });
 
   describe('process - PROJECT_TASKS', () => {
     it('fetches tasks, uploads workbook, and returns result', async () => {
-      const job = makeJob(ExportJobType.PROJECT_TASKS, { projectId: 'p-1', requesterId: 'u-1' });
+      const job = makeJob(ExportJobType.PROJECT_TASKS, {
+        projectId: 'p-1',
+        requesterId: 'u-1',
+        orgId: 'o-1',
+        requestId: 'req-1',
+      });
 
       const result = await processor.process(job);
 
@@ -131,6 +113,21 @@ describe('ExportProcessor', () => {
       expect(result).toHaveProperty('downloadUrl');
       expect(result).toHaveProperty('filename');
       expect(result.rowCount).toBe(0);
+    });
+
+    it('claims the export by its own request job id', async () => {
+      const job = makeJob(ExportJobType.PROJECT_TASKS, {
+        projectId: 'p-1',
+        requesterId: 'u-1',
+        orgId: 'o-1',
+        requestId: 'req-1',
+      });
+
+      const first = await processor.process(job);
+      const replay = await processor.process(job);
+
+      expect(cloudinary.uploadBuffer).toHaveBeenCalledTimes(1);
+      expect(replay.downloadUrl).toBe(first.downloadUrl);
     });
   });
 
@@ -153,20 +150,14 @@ describe('ExportProcessor', () => {
     });
 
     it('skips upload+email when the claim is already taken and returns the recorded result', async () => {
-      await claims.claim('report:job-1');
-      await claims.succeed('report:job-1', {
+      const { acquired } = await claims.acquire(['report:job-1']);
+      await claims.complete(acquired, {
         downloadUrl: 'https://cached.url',
         filename: 'cached.xlsx',
         rowCount: 3,
       });
 
-      const job = makeJob(ExportJobType.WEEKLY_TASKS_REPORT, {
-        orgId: 'o-1',
-        ownerEmail: 'o@a.com',
-        ownerName: 'Owner',
-        orgName: 'Acme',
-        period: 'weekly-2026-12-28',
-      });
+      const job = makeJob(ExportJobType.WEEKLY_TASKS_REPORT, weeklyData);
 
       const result = await processor.process(job);
 
@@ -180,42 +171,85 @@ describe('ExportProcessor', () => {
         Object.assign(new Error('socket closed'), { code: 'ETIMEDOUT' }),
       );
 
-      const data = {
-        orgId: 'o-1',
-        ownerEmail: 'o@a.com',
-        ownerName: 'Owner',
-        orgName: 'Acme',
-        period: 'weekly-2026-12-28',
-      };
-
       await expect(
-        processor.process(makeJob(ExportJobType.WEEKLY_TASKS_REPORT, data)),
+        processor.process(makeJob(ExportJobType.WEEKLY_TASKS_REPORT, weeklyData)),
       ).rejects.toThrow('socket closed');
-      await processor.process(makeJob(ExportJobType.WEEKLY_TASKS_REPORT, data));
+      await processor.process(makeJob(ExportJobType.WEEKLY_TASKS_REPORT, weeklyData));
 
       expect(cloudinary.uploadBuffer).toHaveBeenCalledTimes(1);
       expect(mailer.sendReportEmail).toHaveBeenCalledTimes(1);
     });
 
-    it('fails a permanent upload rejection on the first attempt', async () => {
+    it('releases the claim when the preparation fails before the upload', async () => {
+      prisma.task.findMany.mockRejectedValueOnce(
+        Object.assign(new Error('Can’t reach database server'), { code: 'P1001' }),
+      );
+
+      await expect(
+        processor.process(makeJob(ExportJobType.WEEKLY_TASKS_REPORT, weeklyData)),
+      ).rejects.toThrow('database server');
+
+      expect(cloudinary.uploadBuffer).not.toHaveBeenCalled();
+      // Released, so the retry redoes the query instead of returning an empty result.
+      expect(claimsPrisma.rows.get('report:job-1')).toMatchObject({ state: 'RELEASED' });
+
+      const retry = await processor.process(makeJob(ExportJobType.WEEKLY_TASKS_REPORT, weeklyData));
+
+      expect(prisma.task.findMany).toHaveBeenCalledTimes(2);
+      expect(cloudinary.uploadBuffer).toHaveBeenCalledTimes(1);
+      expect(retry.downloadUrl).toBe('https://cdn.example.com/file.xlsx');
+    });
+
+    it('persists the result before reporting progress and survives a progress failure', async () => {
+      const job = makeJob(ExportJobType.WEEKLY_TASKS_REPORT, weeklyData);
+      job.updateProgress.mockImplementation(async (value: number) => {
+        if (value === 100) throw new Error('progress channel closed');
+      });
+
+      const result = await processor.process(job);
+
+      expect(result.downloadUrl).toBe('https://cdn.example.com/file.xlsx');
+      expect(claimsPrisma.rows.get('report:job-1')).toMatchObject({
+        state: 'DONE',
+        result: JSON.stringify(result),
+      });
+
+      // A later duplicate still gets the workbook, not an empty download URL.
+      const replay = await processor.process(
+        makeJob(ExportJobType.WEEKLY_TASKS_REPORT, weeklyData),
+      );
+      expect(replay.downloadUrl).toBe('https://cdn.example.com/file.xlsx');
+      expect(cloudinary.uploadBuffer).toHaveBeenCalledTimes(1);
+    });
+
+    it('fails a permanent upload rejection on the first attempt and frees the claim', async () => {
       cloudinary.uploadBuffer.mockRejectedValueOnce(
         Object.assign(new Error('Cloudinary rejected the file'), { providerStatus: 400 }),
       );
 
       await expect(
-        processor.process(
-          makeJob(ExportJobType.WEEKLY_TASKS_REPORT, {
-            orgId: 'o-1',
-            ownerEmail: 'o@a.com',
-            ownerName: 'Owner',
-            orgName: 'Acme',
-            period: 'weekly-2026-12-28',
-          }),
-        ),
+        processor.process(makeJob(ExportJobType.WEEKLY_TASKS_REPORT, weeklyData)),
       ).rejects.toBeInstanceOf(UnrecoverableError);
 
       expect(mailer.sendReportEmail).not.toHaveBeenCalled();
-      expect(claimsPrisma.rows.size).toBe(0);
+      expect(claimsPrisma.rows.get('report:job-1')?.state).toBe('RELEASED');
+    });
+
+    it('leaves a duplicate of the same job able to run after a pre-dispatch failure', async () => {
+      // A second scheduler run enqueued a new job for the same org and period.
+      prisma.task.findMany.mockRejectedValueOnce(new Error('boom'));
+
+      await expect(
+        processor.process(makeJob(ExportJobType.WEEKLY_TASKS_REPORT, weeklyData, 'job-a')),
+      ).rejects.toThrow('boom');
+
+      // The business key belongs to the failed job's key set and was released with it.
+      expect(claimsPrisma.rows.get('report:o-1:weekly-2026-12-28')?.state).toBe('RELEASED');
+
+      await processor.process(makeJob(ExportJobType.WEEKLY_TASKS_REPORT, weeklyData, 'job-b'));
+
+      expect(cloudinary.uploadBuffer).toHaveBeenCalledTimes(1);
+      expect(mailer.sendReportEmail).toHaveBeenCalledTimes(1);
     });
   });
 

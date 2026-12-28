@@ -13,6 +13,9 @@ export interface FailureClassification {
   error: Error;
 }
 
+/** How far down the `cause` chain to look for a recognised failure. */
+const MAX_CAUSE_DEPTH = 5;
+
 /** nodemailer codes that a retry cannot fix: auth, recipient, or message rejected. */
 const PERMANENT_SMTP_CODES = new Set(['EAUTH', 'EENVELOPE', 'EMESSAGE', 'EINVALIDFROM']);
 
@@ -44,6 +47,11 @@ const AMBIGUOUS_CODES = new Set(['ETIMEDOUT', 'ESOCKET', 'ECONNECTION', 'ECONNRE
  *
  * "Effect landed" is the conservative answer: when it is unclear, the claim is kept
  * so the effect is at most once, never twice.
+ *
+ * A native `fetch` failure wraps the socket error: `TypeError: fetch failed` with the
+ * real `ECONNREFUSED` / `ENOTFOUND` / `EAI_AGAIN` on `error.cause`. Reading only the
+ * outer error would call that unrecognised and keep the claim, so the cause chain is
+ * inspected before falling back to "unclassified".
  */
 export function classifyJobFailure(error: unknown): FailureClassification {
   const err = toError(error);
@@ -52,42 +60,14 @@ export function classifyJobFailure(error: unknown): FailureClassification {
     return result('permanent', false, 'marked unrecoverable', err);
   }
 
-  const smtpCode = numberField(err, 'responseCode');
-  if (smtpCode !== undefined) {
-    if (smtpCode >= 500) return result('permanent', false, `SMTP ${smtpCode}`, err);
-    if (smtpCode >= 400) return result('transient', false, `SMTP ${smtpCode}`, err);
-  }
+  const own = signal(err);
+  if (own) return result(own.kind, own.effectMayHaveLanded, own.reason, err);
 
-  const providerStatus = numberField(err, 'providerStatus');
-  if (providerStatus !== undefined) {
-    if (providerStatus >= 400 && providerStatus < 500) {
-      return result('permanent', false, `HTTP ${providerStatus}`, err);
+  for (const nested of causeChain(err)) {
+    const found = signal(nested);
+    if (found) {
+      return result(found.kind, found.effectMayHaveLanded, `cause:${found.reason}`, err);
     }
-    if (providerStatus >= 500) return result('transient', true, `HTTP ${providerStatus}`, err);
-  }
-
-  const httpStatus = numberField(err, 'status') ?? numberField(err, 'statusCode');
-  if (httpStatus !== undefined && httpStatus >= 400) {
-    if (httpStatus < 500) return result('permanent', false, `HTTP ${httpStatus}`, err);
-    return result('transient', true, `HTTP ${httpStatus}`, err);
-  }
-
-  const code = stringField(err, 'code');
-
-  if (code && PERMANENT_SMTP_CODES.has(code)) {
-    return result('permanent', false, code, err);
-  }
-
-  if (code && NOT_DISPATCHED_CODES.has(code)) {
-    return result('transient', false, code, err);
-  }
-
-  if (code && AMBIGUOUS_CODES.has(code)) {
-    return result('transient', true, code, err);
-  }
-
-  if (err.name === 'TimeoutError' || err.name === 'AbortError') {
-    return result('transient', true, err.name, err);
   }
 
   return result('transient', true, 'unclassified', err);
@@ -96,6 +76,76 @@ export function classifyJobFailure(error: unknown): FailureClassification {
 /** Builds the error a processor throws for a failure no retry can fix. */
 export function permanentJobError(message: string): UnrecoverableError {
   return new UnrecoverableError(message);
+}
+
+interface Signal {
+  kind: FailureKind;
+  effectMayHaveLanded: boolean;
+  reason: string;
+}
+
+/** Reads one error's own fields. `null` means it carries no recognised signal. */
+function signal(err: Error): Signal | null {
+  const smtpCode = numberField(err, 'responseCode');
+  if (smtpCode !== undefined) {
+    if (smtpCode >= 500)
+      return { kind: 'permanent', effectMayHaveLanded: false, reason: `SMTP ${smtpCode}` };
+    if (smtpCode >= 400) {
+      return { kind: 'transient', effectMayHaveLanded: false, reason: `SMTP ${smtpCode}` };
+    }
+  }
+
+  const providerStatus = numberField(err, 'providerStatus');
+  if (providerStatus !== undefined) {
+    if (providerStatus >= 400 && providerStatus < 500) {
+      return { kind: 'permanent', effectMayHaveLanded: false, reason: `HTTP ${providerStatus}` };
+    }
+    if (providerStatus >= 500) {
+      return { kind: 'transient', effectMayHaveLanded: true, reason: `HTTP ${providerStatus}` };
+    }
+  }
+
+  const httpStatus = numberField(err, 'status') ?? numberField(err, 'statusCode');
+  if (httpStatus !== undefined && httpStatus >= 400) {
+    if (httpStatus < 500) {
+      return { kind: 'permanent', effectMayHaveLanded: false, reason: `HTTP ${httpStatus}` };
+    }
+    return { kind: 'transient', effectMayHaveLanded: true, reason: `HTTP ${httpStatus}` };
+  }
+
+  const code = stringField(err, 'code');
+
+  if (code && PERMANENT_SMTP_CODES.has(code)) {
+    return { kind: 'permanent', effectMayHaveLanded: false, reason: code };
+  }
+
+  if (code && NOT_DISPATCHED_CODES.has(code)) {
+    return { kind: 'transient', effectMayHaveLanded: false, reason: code };
+  }
+
+  if (code && AMBIGUOUS_CODES.has(code)) {
+    return { kind: 'transient', effectMayHaveLanded: true, reason: code };
+  }
+
+  if (err.name === 'TimeoutError' || err.name === 'AbortError') {
+    return { kind: 'transient', effectMayHaveLanded: true, reason: err.name };
+  }
+
+  return null;
+}
+
+/** The `cause` chain of an error, outermost first, without the error itself. */
+function causeChain(err: Error): Error[] {
+  const chain: Error[] = [];
+  let current = (err as { cause?: unknown }).cause;
+
+  while (current !== undefined && current !== null && chain.length < MAX_CAUSE_DEPTH) {
+    const next = toError(current);
+    chain.push(next);
+    current = (next as { cause?: unknown }).cause;
+  }
+
+  return chain;
 }
 
 function result(

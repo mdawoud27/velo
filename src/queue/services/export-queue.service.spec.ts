@@ -20,15 +20,29 @@ describe('ExportQueueService', () => {
   });
 
   describe('addProjectExportJob', () => {
-    it('enqueues with a deterministic jobId', async () => {
-      const data = { projectId: 'p-1', requesterId: 'u-1', orgId: 'o-1' };
+    const data = { projectId: 'p-1', requesterId: 'u-1', orgId: 'o-1' };
+
+    it('gives every new request its own job id', async () => {
+      await service.addProjectExportJob(data);
       await service.addProjectExportJob(data);
 
-      expect(queue.add).toHaveBeenCalledWith(
-        ExportJobType.PROJECT_TASKS,
-        data,
-        expect.objectContaining({ jobId: 'project-export-p-1-u-1' }),
-      );
+      const first = queue.add.mock.calls[0][2].jobId as string;
+      const second = queue.add.mock.calls[1][2].jobId as string;
+
+      expect(first).toMatch(/^project-export-p-1-u-1-.+/);
+      expect(second).toMatch(/^project-export-p-1-u-1-.+/);
+      // A new request is a new job, so it re-reads the tasks instead of reusing a
+      // claim and workbook left by an earlier, already evicted job.
+      expect(second).not.toBe(first);
+    });
+
+    it('records the request discriminator in the payload', async () => {
+      await service.addProjectExportJob(data);
+
+      const [name, payload, options] = queue.add.mock.calls[0];
+      expect(name).toBe(ExportJobType.PROJECT_TASKS);
+      expect(payload).toEqual({ ...data, requestId: expect.any(String) });
+      expect(options.jobId).toContain(payload.requestId);
     });
   });
 

@@ -2,6 +2,7 @@ import { UnrecoverableError } from 'bullmq';
 import { EmailProcessor } from './email.processor';
 import { EmailJobType } from '../constants/constants';
 import { SideEffectClaimService } from '../services/side-effect-claim.service';
+import { makeClaimLogger, makeClaimPrisma } from '../../../test/support/side-effect-claim.fake';
 
 function makeMail() {
   return {
@@ -17,49 +18,17 @@ function makeMail() {
   } as any;
 }
 
-function makeLogger() {
-  return { log: jest.fn(), error: jest.fn(), warn: jest.fn(), debug: jest.fn() } as any;
-}
-
-/** In-memory stand-in for the SideEffectClaim table. */
-function makePrisma() {
-  const rows = new Map<string, string | null>();
-  return {
-    rows,
-    sideEffectClaim: {
-      create: async ({ data }: { data: { key: string } }) => {
-        if (rows.has(data.key)) {
-          throw Object.assign(new Error('Unique constraint failed'), { code: 'P2002' });
-        }
-        rows.set(data.key, null);
-        return { key: data.key };
-      },
-      update: async ({ where, data }: { where: { key: string }; data: { result: string } }) => {
-        rows.set(where.key, data.result);
-        return { key: where.key };
-      },
-      findUnique: async ({ where }: { where: { key: string } }) =>
-        rows.has(where.key) ? { key: where.key, result: rows.get(where.key) } : null,
-      deleteMany: async ({ where }: { where: { key: { in: string[] } } }) => {
-        let count = 0;
-        for (const key of where.key.in) if (rows.delete(key)) count += 1;
-        return { count };
-      },
-    },
-  } as any;
-}
-
 describe('EmailProcessor', () => {
   let processor: EmailProcessor;
   let mail: ReturnType<typeof makeMail>;
-  let logger: ReturnType<typeof makeLogger>;
-  let prisma: ReturnType<typeof makePrisma>;
+  let logger: ReturnType<typeof makeClaimLogger>;
+  let prisma: ReturnType<typeof makeClaimPrisma>;
   let claims: SideEffectClaimService;
 
   beforeEach(() => {
     mail = makeMail();
-    logger = makeLogger();
-    prisma = makePrisma();
+    logger = makeClaimLogger();
+    prisma = makeClaimPrisma();
     claims = new SideEffectClaimService(prisma, logger);
     processor = new EmailProcessor(mail, logger, claims);
   });
@@ -73,6 +42,7 @@ describe('EmailProcessor', () => {
     await processor.process(job);
 
     expect(mail.sendWelcomeEmail).toHaveBeenCalledWith('a@b.com', 'Alice');
+    expect(prisma.rows.get('email:1')).toMatchObject({ state: 'DONE' });
   });
 
   it('processes VERIFY_EMAIL job', async () => {
@@ -139,6 +109,20 @@ describe('EmailProcessor', () => {
       expect(mail.sendWelcomeEmail).toHaveBeenCalledTimes(2);
     });
 
+    it('releases the claim when the failure is nested inside a fetch error', async () => {
+      const nested = new TypeError('fetch failed');
+      (nested as { cause?: unknown }).cause = Object.assign(new Error('connect ECONNREFUSED'), {
+        code: 'ECONNREFUSED',
+      });
+
+      mail.sendWelcomeEmail.mockRejectedValueOnce(nested).mockResolvedValueOnce(undefined);
+
+      await expect(processor.process(welcomeJob())).rejects.toThrow('fetch failed');
+      await processor.process(welcomeJob());
+
+      expect(mail.sendWelcomeEmail).toHaveBeenCalledTimes(2);
+    });
+
     it('fails a permanent rejection on the first attempt and frees the claim', async () => {
       mail.sendWelcomeEmail.mockRejectedValue(
         Object.assign(new Error('Mailbox not found'), { responseCode: 550 }),
@@ -146,7 +130,7 @@ describe('EmailProcessor', () => {
 
       await expect(processor.process(welcomeJob())).rejects.toBeInstanceOf(UnrecoverableError);
       expect(mail.sendWelcomeEmail).toHaveBeenCalledTimes(1);
-      expect(prisma.rows.size).toBe(0);
+      expect(prisma.rows.get('email:job-1')?.state).toBe('RELEASED');
     });
 
     it('claims a due reminder by task and due date as well as by job id', async () => {
@@ -166,6 +150,31 @@ describe('EmailProcessor', () => {
 
       expect(mail.sendDueReminderEmail).toHaveBeenCalledTimes(1);
       expect(prisma.rows.has('due-reminder:t-1:2026-12-28')).toBe(true);
+    });
+
+    it('delivers a legacy due reminder that carries no business identifiers', async () => {
+      const legacy = {
+        to: 'a@b.com',
+        name: 'Alice',
+        taskTitle: 'Ship it',
+        dueDate: 'Monday, December 28',
+        taskUrl: 'https://app/tasks/t-1',
+      };
+
+      await processor.process({
+        id: 'legacy-a',
+        name: EmailJobType.DUE_REMINDER,
+        data: legacy,
+      } as any);
+      await processor.process({
+        id: 'legacy-b',
+        name: EmailJobType.DUE_REMINDER,
+        data: legacy,
+      } as any);
+
+      // No shared `due-reminder:undefined:undefined` key: both reminders are delivered.
+      expect(mail.sendDueReminderEmail).toHaveBeenCalledTimes(2);
+      expect(prisma.rows.has('due-reminder:undefined:undefined')).toBe(false);
     });
 
     it('claims a subscription warning by org and period as well as by job id', async () => {
@@ -191,6 +200,30 @@ describe('EmailProcessor', () => {
       expect(prisma.rows.has('subscription-expiry-warning:org-1:2027-01-04T00:00:00.000Z')).toBe(
         true,
       );
+    });
+
+    it('delivers a legacy subscription warning that carries no org id', async () => {
+      const legacy = {
+        email: 'owner@acme.com',
+        orgName: 'Acme',
+        expiresAt: '2027-01-04T00:00:00.000Z',
+      };
+
+      await processor.process({
+        id: 'legacy-c',
+        name: EmailJobType.SUBSCRIPTION_EXPIRY_WARNING,
+        data: legacy,
+      } as any);
+      await processor.process({
+        id: 'legacy-d',
+        name: EmailJobType.SUBSCRIPTION_EXPIRY_WARNING,
+        data: legacy,
+      } as any);
+
+      expect(mail.sendSubscriptionExpiryWarningEmail).toHaveBeenCalledTimes(2);
+      expect(
+        prisma.rows.has('subscription-expiry-warning:undefined:2027-01-04T00:00:00.000Z'),
+      ).toBe(false);
     });
   });
 });

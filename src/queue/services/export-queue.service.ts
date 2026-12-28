@@ -1,6 +1,7 @@
 import { InjectQueue } from '@nestjs/bullmq';
 import { ForbiddenException, Injectable } from '@nestjs/common';
 import { Job, Queue } from 'bullmq';
+import { randomUUID } from 'crypto';
 
 import { ResourceNotFoundException } from 'src/common/exceptions';
 import { EXPORT_JOB_OPTIONS, EXPORT_QUEUE, ExportJobType } from '../constants';
@@ -17,12 +18,27 @@ import {
 export class ExportQueueService {
   constructor(@InjectQueue(EXPORT_QUEUE) private readonly queue: Queue) {}
 
-  // On-demand project export
-  async addProjectExportJob(data: ProjectExportJobData): Promise<Job> {
-    return this.queue.add(ExportJobType.PROJECT_TASKS, data, {
-      ...EXPORT_JOB_OPTIONS,
-      jobId: `project-export-${data.projectId}-${data.requesterId}`,
-    });
+  /**
+   * On-demand project export.
+   *
+   * The job id carries a discriminator for this request, so a second export request
+   * for the same project and requester is a new job with a new claim and re-reads the
+   * current tasks. A retry of the same job keeps the id it was queued with, so the
+   * retry still collapses onto the claim its first attempt took. Without the
+   * discriminator, BullMQ's finished-job retention (50 completed) would let a later
+   * request reuse the id of an evicted job and inherit its claim and workbook.
+   */
+  async addProjectExportJob(data: Omit<ProjectExportJobData, 'requestId'>): Promise<Job> {
+    const requestId = randomUUID();
+
+    return this.queue.add(
+      ExportJobType.PROJECT_TASKS,
+      { ...data, requestId },
+      {
+        ...EXPORT_JOB_OPTIONS,
+        jobId: `project-export-${data.projectId}-${data.requesterId}-${requestId}`,
+      },
+    );
   }
 
   // Scheduled report jobs (called by schedulers)

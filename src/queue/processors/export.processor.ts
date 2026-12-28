@@ -19,6 +19,9 @@ import { LoggerService } from 'src/logger/logger.service';
 import { SideEffectClaimService } from '../services/side-effect-claim.service';
 import { permanentJobError } from '../utils/failure-classification';
 
+/** Called once the external effect (the upload) is about to be dispatched. */
+type MarkDispatched = () => void;
+
 @Processor(EXPORT_QUEUE)
 export class ExportProcessor extends WorkerHost {
   constructor(
@@ -61,7 +64,9 @@ export class ExportProcessor extends WorkerHost {
     const safeName = project?.name ? sanitizeFilename(project.name) : projectId;
     const filename = `tasks-${safeName}-${Date.now()}.xlsx`;
 
-    return this.runGuarded([`report:${job.id}`], filename, async () => {
+    // The job id carries the request discriminator, so a retry of this job collapses
+    // onto this claim while a new request gets its own.
+    return this.runGuarded(job, [`report:${job.id}`], filename, async (markDispatched) => {
       await job.updateProgress(10);
 
       const tasks = await this.prisma.task.findMany({
@@ -106,6 +111,7 @@ export class ExportProcessor extends WorkerHost {
 
       const buffer = await workbookToBuffer(workbook);
 
+      markDispatched();
       const result = await this.cloudinary.uploadBuffer(
         buffer,
         filename,
@@ -113,7 +119,6 @@ export class ExportProcessor extends WorkerHost {
         'velo/exports',
       );
 
-      await job.updateProgress(100);
       this.logger.log(`Project export complete: ${result.secureUrl}`);
 
       return {
@@ -134,78 +139,82 @@ export class ExportProcessor extends WorkerHost {
     const reportPeriod = `${weekAgo.toLocaleDateString()} – ${new Date().toLocaleDateString()}`;
     const filename = `weekly-tasks-${sanitizeFilename(orgName)}-${job.id}.xlsx`;
 
-    return this.runGuarded(this.reportKeys(job, orgId, period), filename, async () => {
-      const tasks = await this.prisma.task.findMany({
-        where: {
-          project: { team: { orgId } },
-          deletedAt: null,
-          // Tasks created OR updated this week
-          OR: [{ createdAt: { gte: weekAgo } }, { updatedAt: { gte: weekAgo } }],
-        },
-        include: {
-          assignee: { select: { name: true } },
-          project: { select: { name: true } },
-          _count: { select: { comments: true } },
-        },
-        orderBy: { updatedAt: 'desc' },
-      });
+    return this.runGuarded(
+      job,
+      this.reportKeys(job, orgId, period),
+      filename,
+      async (markDispatched) => {
+        const tasks = await this.prisma.task.findMany({
+          where: {
+            project: { team: { orgId } },
+            deletedAt: null,
+            // Tasks created OR updated this week
+            OR: [{ createdAt: { gte: weekAgo } }, { updatedAt: { gte: weekAgo } }],
+          },
+          include: {
+            assignee: { select: { name: true } },
+            project: { select: { name: true } },
+            _count: { select: { comments: true } },
+          },
+          orderBy: { updatedAt: 'desc' },
+        });
 
-      await job.updateProgress(40);
+        await job.updateProgress(40);
 
-      const workbook = new ExcelJS.Workbook();
-      workbook.creator = 'Velo';
+        const workbook = new ExcelJS.Workbook();
+        workbook.creator = 'Velo';
 
-      const rows: TaskRow[] = tasks.map((t) => ({
-        title: t.title,
-        status: t.status,
-        priority: t.priority,
-        assigneeName: t.assignee?.name ?? 'Unassigned',
-        dueDate: t.dueDate ? t.dueDate.toLocaleDateString() : '—',
-        tags: t.tags.join(', '),
-        commentsCount: t._count.comments,
-        createdAt: t.createdAt.toLocaleDateString(),
-      }));
+        const rows: TaskRow[] = tasks.map((t) => ({
+          title: t.title,
+          status: t.status,
+          priority: t.priority,
+          assigneeName: t.assignee?.name ?? 'Unassigned',
+          dueDate: t.dueDate ? t.dueDate.toLocaleDateString() : '—',
+          tags: t.tags.join(', '),
+          commentsCount: t._count.comments,
+          createdAt: t.createdAt.toLocaleDateString(),
+        }));
 
-      buildTasksSheet(workbook, 'Tasks This Week', rows);
-      addSummarySheet(workbook, {
-        total: tasks.length,
-        done: tasks.filter((t) => t.status === TaskStatus.DONE).length,
-        inProgress: tasks.filter((t) => t.status === 'IN_PROGRESS').length,
-        overdue: tasks.filter(
-          (t) => t.dueDate && t.dueDate < new Date() && t.status !== TaskStatus.DONE,
-        ).length,
-        period: `Week of ${weekAgo.toLocaleDateString()} – ${new Date().toLocaleDateString()}`,
-      });
+        buildTasksSheet(workbook, 'Tasks This Week', rows);
+        addSummarySheet(workbook, {
+          total: tasks.length,
+          done: tasks.filter((t) => t.status === TaskStatus.DONE).length,
+          inProgress: tasks.filter((t) => t.status === 'IN_PROGRESS').length,
+          overdue: tasks.filter(
+            (t) => t.dueDate && t.dueDate < new Date() && t.status !== TaskStatus.DONE,
+          ).length,
+          period: `Week of ${weekAgo.toLocaleDateString()} – ${new Date().toLocaleDateString()}`,
+        });
 
-      await job.updateProgress(70);
+        await job.updateProgress(70);
 
-      const buffer = await workbookToBuffer(workbook);
+        const buffer = await workbookToBuffer(workbook);
 
-      const { downloadUrl } = await this.uploadAndNotify(
-        buffer,
-        filename,
-        'velo/reports/weekly',
-        async (url) => {
-          await this.mailer.sendReportEmail({
-            to: ownerEmail,
-            name: ownerName,
-            orgName,
-            reportType: 'Weekly Tasks Report',
-            period: reportPeriod,
-            downloadUrl: url,
-            rowCount: tasks.length,
-          });
-        },
-      );
+        markDispatched();
+        const { downloadUrl } = await this.uploadAndNotify(
+          buffer,
+          filename,
+          'velo/reports/weekly',
+          async (url) => {
+            await this.mailer.sendReportEmail({
+              to: ownerEmail,
+              name: ownerName,
+              orgName,
+              reportType: 'Weekly Tasks Report',
+              period: reportPeriod,
+              downloadUrl: url,
+              rowCount: tasks.length,
+            });
+          },
+        );
 
-      await job.updateProgress(100);
-
-      return {
-        downloadUrl,
-        filename,
-        rowCount: tasks.length,
-      };
-    });
+        return {
+          downloadUrl,
+          filename,
+          rowCount: tasks.length,
+        };
+      },
+    );
   }
 
   // Scheduled: bi-weekly projects report
@@ -217,94 +226,98 @@ export class ExportProcessor extends WorkerHost {
     const now = new Date();
     const filename = `projects-report-${sanitizeFilename(orgName)}-${job.id}.xlsx`;
 
-    return this.runGuarded(this.reportKeys(job, orgId, period), filename, async () => {
-      const projects = await this.prisma.project.findMany({
-        where: { team: { orgId }, deletedAt: null },
-        include: {
-          _count: {
-            select: {
-              tasks: { where: { deletedAt: null } },
-              members: true,
+    return this.runGuarded(
+      job,
+      this.reportKeys(job, orgId, period),
+      filename,
+      async (markDispatched) => {
+        const projects = await this.prisma.project.findMany({
+          where: { team: { orgId }, deletedAt: null },
+          include: {
+            _count: {
+              select: {
+                tasks: { where: { deletedAt: null } },
+                members: true,
+              },
+            },
+            tasks: {
+              where: { deletedAt: null },
+              select: { status: true, dueDate: true },
             },
           },
-          tasks: {
-            where: { deletedAt: null },
-            select: { status: true, dueDate: true },
-          },
-        },
-      });
-
-      await job.updateProgress(40);
-
-      const workbook = new ExcelJS.Workbook();
-      workbook.creator = 'Velo';
-      const sheet = workbook.addWorksheet('Projects');
-
-      sheet.columns = [
-        { header: 'Project Name', key: 'name', width: 35 },
-        { header: 'Status', key: 'status', width: 12 },
-        { header: 'Total Tasks', key: 'totalTasks', width: 14 },
-        { header: 'Done', key: 'doneTasks', width: 10 },
-        { header: 'In Progress', key: 'inProgress', width: 14 },
-        { header: 'Overdue Tasks', key: 'overdue', width: 14 },
-        { header: '% Complete', key: 'completion', width: 13 },
-        { header: 'Members', key: 'members', width: 10 },
-      ];
-
-      sheet.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
-      sheet.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF2D3748' } };
-      sheet.views = [{ state: 'frozen', ySplit: 1 }];
-
-      projects.forEach((p) => {
-        const total = p.tasks.length;
-        const done = p.tasks.filter((t) => t.status === TaskStatus.DONE).length;
-        const inProg = p.tasks.filter((t) => t.status === 'IN_PROGRESS').length;
-        const overdue = p.tasks.filter(
-          (t) => t.dueDate && t.dueDate < now && t.status !== TaskStatus.DONE,
-        ).length;
-        const pct = total > 0 ? `${Math.round((done / total) * 100)}%` : 'N/A';
-
-        sheet.addRow({
-          name: p.name,
-          status: p.status,
-          totalTasks: total,
-          doneTasks: done,
-          inProgress: inProg,
-          overdue,
-          completion: pct,
-          members: p._count.members,
         });
-      });
 
-      await job.updateProgress(70);
+        await job.updateProgress(40);
 
-      const buffer = await workbookToBuffer(workbook);
+        const workbook = new ExcelJS.Workbook();
+        workbook.creator = 'Velo';
+        const sheet = workbook.addWorksheet('Projects');
 
-      const { downloadUrl } = await this.uploadAndNotify(
-        buffer,
-        filename,
-        'velo/reports/biweekly',
-        async (url) => {
-          await this.mailer.sendReportEmail({
-            to: ownerEmail,
-            name: ownerName,
-            orgName,
-            reportType: 'Bi-Weekly Projects Report',
-            period: `${now.toLocaleDateString()}`,
-            downloadUrl: url,
-            rowCount: projects.length,
+        sheet.columns = [
+          { header: 'Project Name', key: 'name', width: 35 },
+          { header: 'Status', key: 'status', width: 12 },
+          { header: 'Total Tasks', key: 'totalTasks', width: 14 },
+          { header: 'Done', key: 'doneTasks', width: 10 },
+          { header: 'In Progress', key: 'inProgress', width: 14 },
+          { header: 'Overdue Tasks', key: 'overdue', width: 14 },
+          { header: '% Complete', key: 'completion', width: 13 },
+          { header: 'Members', key: 'members', width: 10 },
+        ];
+
+        sheet.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
+        sheet.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF2D3748' } };
+        sheet.views = [{ state: 'frozen', ySplit: 1 }];
+
+        projects.forEach((p) => {
+          const total = p.tasks.length;
+          const done = p.tasks.filter((t) => t.status === TaskStatus.DONE).length;
+          const inProg = p.tasks.filter((t) => t.status === 'IN_PROGRESS').length;
+          const overdue = p.tasks.filter(
+            (t) => t.dueDate && t.dueDate < now && t.status !== TaskStatus.DONE,
+          ).length;
+          const pct = total > 0 ? `${Math.round((done / total) * 100)}%` : 'N/A';
+
+          sheet.addRow({
+            name: p.name,
+            status: p.status,
+            totalTasks: total,
+            doneTasks: done,
+            inProgress: inProg,
+            overdue,
+            completion: pct,
+            members: p._count.members,
           });
-        },
-      );
+        });
 
-      await job.updateProgress(100);
+        await job.updateProgress(70);
 
-      return {
-        downloadUrl,
-        filename,
-        rowCount: projects.length,
-      };
-    });
+        const buffer = await workbookToBuffer(workbook);
+
+        markDispatched();
+        const { downloadUrl } = await this.uploadAndNotify(
+          buffer,
+          filename,
+          'velo/reports/biweekly',
+          async (url) => {
+            await this.mailer.sendReportEmail({
+              to: ownerEmail,
+              name: ownerName,
+              orgName,
+              reportType: 'Bi-Weekly Projects Report',
+              period: `${now.toLocaleDateString()}`,
+              downloadUrl: url,
+              rowCount: projects.length,
+            });
+          },
+        );
+
+        return {
+          downloadUrl,
+          filename,
+          rowCount: projects.length,
+        };
+      },
+    );
   }
 
   // Scheduled: monthly org report
@@ -317,108 +330,117 @@ export class ExportProcessor extends WorkerHost {
     const monthAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
     const filename = `monthly-org-report-${sanitizeFilename(orgName)}-${job.id}.xlsx`;
 
-    return this.runGuarded(this.reportKeys(job, orgId, period), filename, async () => {
-      const [members, projects] = await this.prisma.$transaction([
-        this.prisma.orgMember.findMany({
-          where: { orgId },
-          select: {
-            role: true,
-            joinedAt: true,
-            user: { select: { name: true, email: true } },
-          },
-        }),
-        this.prisma.project.count({ where: { team: { orgId }, deletedAt: null } }),
-      ]);
+    return this.runGuarded(
+      job,
+      this.reportKeys(job, orgId, period),
+      filename,
+      async (markDispatched) => {
+        const [members, projects] = await this.prisma.$transaction([
+          this.prisma.orgMember.findMany({
+            where: { orgId },
+            select: {
+              role: true,
+              joinedAt: true,
+              user: { select: { name: true, email: true } },
+            },
+          }),
+          this.prisma.project.count({ where: { team: { orgId }, deletedAt: null } }),
+        ]);
 
-      const taskStats = await this.prisma.task.groupBy({
-        by: ['status'],
-        where: { project: { team: { orgId } }, deletedAt: null },
-        _count: { _all: true },
-        orderBy: { status: 'asc' },
-      });
-
-      await job.updateProgress(40);
-
-      const workbook = new ExcelJS.Workbook();
-      workbook.creator = 'Velo';
-
-      const summarySheet = workbook.addWorksheet('Organization Summary');
-      summarySheet.columns = [{ width: 30 }, { width: 20 }];
-
-      const statusMap = Object.fromEntries(taskStats.map((s) => [s.status, s._count?._all ?? 0]));
-      const totalTasks = Object.values(statusMap).reduce((a, b) => a + b, 0);
-
-      const summaryRows: [string, string | number][] = [
-        ['Organization', orgName],
-        ['Report Period', `${monthAgo.toLocaleDateString()} – ${new Date().toLocaleDateString()}`],
-        ['Total Members', members.length],
-        ['Active Projects', projects],
-        ['Total Tasks', totalTasks],
-        ['Tasks Done', statusMap['DONE'] ?? 0],
-        ['In Progress', statusMap['IN_PROGRESS'] ?? 0],
-        [
-          'Completion Rate',
-          totalTasks > 0 ? `${Math.round(((statusMap['DONE'] ?? 0) / totalTasks) * 100)}%` : 'N/A',
-        ],
-      ];
-
-      summaryRows.forEach(([label, value]) => {
-        const row = summarySheet.addRow([label, value]);
-        row.getCell(1).font = { bold: true };
-      });
-
-      const membersSheet = workbook.addWorksheet('Members');
-      membersSheet.columns = [
-        { header: 'Name', key: 'name', width: 30 },
-        { header: 'Email', key: 'email', width: 35 },
-        { header: 'Role', key: 'role', width: 12 },
-        { header: 'Joined', key: 'joinedAt', width: 15 },
-      ];
-      membersSheet.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
-      membersSheet.getRow(1).fill = {
-        type: 'pattern',
-        pattern: 'solid',
-        fgColor: { argb: 'FF2D3748' },
-      };
-
-      members.forEach((m) => {
-        membersSheet.addRow({
-          name: m.user.name,
-          email: m.user.email,
-          role: m.role,
-          joinedAt: m.joinedAt.toLocaleDateString(),
+        const taskStats = await this.prisma.task.groupBy({
+          by: ['status'],
+          where: { project: { team: { orgId } }, deletedAt: null },
+          _count: { _all: true },
+          orderBy: { status: 'asc' },
         });
-      });
 
-      await job.updateProgress(70);
+        await job.updateProgress(40);
 
-      const buffer = await workbookToBuffer(workbook);
+        const workbook = new ExcelJS.Workbook();
+        workbook.creator = 'Velo';
 
-      const { downloadUrl } = await this.uploadAndNotify(
-        buffer,
-        filename,
-        'velo/reports/monthly',
-        async (url) => {
-          await this.mailer.sendReportEmail({
-            to: ownerEmail,
-            name: ownerName,
-            orgName,
-            reportType: 'Monthly Organization Report',
-            period: `${monthAgo.toLocaleDateString()} – ${new Date().toLocaleDateString()}`,
-            downloadUrl: url,
-            rowCount: members.length,
+        const summarySheet = workbook.addWorksheet('Organization Summary');
+        summarySheet.columns = [{ width: 30 }, { width: 20 }];
+
+        const statusMap = Object.fromEntries(taskStats.map((s) => [s.status, s._count?._all ?? 0]));
+        const totalTasks = Object.values(statusMap).reduce((a, b) => a + b, 0);
+
+        const summaryRows: [string, string | number][] = [
+          ['Organization', orgName],
+          [
+            'Report Period',
+            `${monthAgo.toLocaleDateString()} – ${new Date().toLocaleDateString()}`,
+          ],
+          ['Total Members', members.length],
+          ['Active Projects', projects],
+          ['Total Tasks', totalTasks],
+          ['Tasks Done', statusMap['DONE'] ?? 0],
+          ['In Progress', statusMap['IN_PROGRESS'] ?? 0],
+          [
+            'Completion Rate',
+            totalTasks > 0
+              ? `${Math.round(((statusMap['DONE'] ?? 0) / totalTasks) * 100)}%`
+              : 'N/A',
+          ],
+        ];
+
+        summaryRows.forEach(([label, value]) => {
+          const row = summarySheet.addRow([label, value]);
+          row.getCell(1).font = { bold: true };
+        });
+
+        const membersSheet = workbook.addWorksheet('Members');
+        membersSheet.columns = [
+          { header: 'Name', key: 'name', width: 30 },
+          { header: 'Email', key: 'email', width: 35 },
+          { header: 'Role', key: 'role', width: 12 },
+          { header: 'Joined', key: 'joinedAt', width: 15 },
+        ];
+        membersSheet.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
+        membersSheet.getRow(1).fill = {
+          type: 'pattern',
+          pattern: 'solid',
+          fgColor: { argb: 'FF2D3748' },
+        };
+
+        members.forEach((m) => {
+          membersSheet.addRow({
+            name: m.user.name,
+            email: m.user.email,
+            role: m.role,
+            joinedAt: m.joinedAt.toLocaleDateString(),
           });
-        },
-      );
+        });
 
-      await job.updateProgress(100);
+        await job.updateProgress(70);
 
-      return {
-        downloadUrl,
-        filename,
-        rowCount: members.length,
-      };
-    });
+        const buffer = await workbookToBuffer(workbook);
+
+        markDispatched();
+        const { downloadUrl } = await this.uploadAndNotify(
+          buffer,
+          filename,
+          'velo/reports/monthly',
+          async (url) => {
+            await this.mailer.sendReportEmail({
+              to: ownerEmail,
+              name: ownerName,
+              orgName,
+              reportType: 'Monthly Organization Report',
+              period: `${monthAgo.toLocaleDateString()} – ${new Date().toLocaleDateString()}`,
+              downloadUrl: url,
+              rowCount: members.length,
+            });
+          },
+        );
+
+        return {
+          downloadUrl,
+          filename,
+          rowCount: members.length,
+        };
+      },
+    );
   }
 
   /**
@@ -432,36 +454,76 @@ export class ExportProcessor extends WorkerHost {
   }
 
   /**
-   * Runs the effect at most once per key set. The claim is taken before the upload,
-   * so a failure after the upload (a failed email) does not re-upload or re-send.
+   * Runs the effect at most once per key set.
+   *
+   * The claim is taken before any work, so a failure after the upload does not
+   * re-upload or re-send. Failures are split by whether the external effect was
+   * dispatched: before dispatch nothing left the process, so the claims are released
+   * and the retry redoes the preparation; after dispatch the failure classifier
+   * decides, keeping the claim when the effect may have landed.
    */
   private async runGuarded(
+    job: Job,
     keys: string[],
     filenameHint: string,
-    produce: () => Promise<ExportJobResult>,
+    produce: (markDispatched: MarkDispatched) => Promise<ExportJobResult>,
   ): Promise<ExportJobResult> {
-    for (const key of keys) {
-      if (!(await this.claims.claim(key))) {
-        this.logger.debug(`Export skipped: side effect ${key} is already claimed`);
-        return await this.claimedResult(key, filenameHint);
-      }
+    const { acquired, duplicate } = await this.claims.acquire(keys);
+
+    if (duplicate) {
+      this.logger.debug(`Export skipped: side effect ${keys.join(', ')} is already claimed`);
+      return await this.claimedResult(keys, filenameHint);
     }
 
+    let dispatched = false;
+    let result: ExportJobResult;
+
     try {
-      const result = await produce();
-      for (const key of keys) await this.claims.succeed(key, result);
-      return result;
+      result = await produce(() => {
+        dispatched = true;
+      });
     } catch (err: unknown) {
-      return await this.claims.fail(keys, err);
+      if (!dispatched) {
+        await this.claims.release(acquired);
+        this.logger.warn(
+          `Export failed before dispatch (${describe(err)}); claim released so the retry redoes it`,
+        );
+        throw err;
+      }
+      return await this.claims.fail(acquired, err);
     }
+
+    // The workbook exists, so its URL is persisted before anything else that can
+    // fail. A failed write releases the claim instead of leaving it done with no
+    // result, so a retry republishes rather than returning an empty download URL.
+    await this.claims.complete(acquired, result);
+    await this.reportProgress(job, 100);
+
+    return result;
   }
 
   /** What a skipped duplicate returns: the recorded outcome, or an empty stand-in. */
-  private async claimedResult(key: string, filenameHint: string): Promise<ExportJobResult> {
-    const stored = await this.claims.result<ExportJobResult>(key);
-    if (stored) return stored;
+  private async claimedResult(keys: string[], filenameHint: string): Promise<ExportJobResult> {
+    for (const key of keys) {
+      const stored = await this.claims.result<ExportJobResult>(key);
+      if (stored) return stored;
+    }
 
     return { downloadUrl: '', filename: filenameHint, rowCount: 0 };
+  }
+
+  /**
+   * Progress reporting after the effect has landed must not fail the job: the upload
+   * succeeded and its result is already persisted.
+   */
+  private async reportProgress(job: Job, value: number): Promise<void> {
+    try {
+      await job.updateProgress(value);
+    } catch (err: unknown) {
+      this.logger.warn(
+        `Could not report progress ${value} for export job ${job.id}: ${describe(err)}`,
+      );
+    }
   }
 
   private async uploadAndNotify(
@@ -481,4 +543,8 @@ export class ExportProcessor extends WorkerHost {
 
     return { downloadUrl: result.secureUrl, filename };
   }
+}
+
+function describe(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }

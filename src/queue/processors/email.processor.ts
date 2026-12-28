@@ -136,26 +136,35 @@ export class EmailProcessor extends WorkerHost {
   /**
    * Sends once per key. The job key closes the retry duplicate for every job type;
    * the business key closes a re-run that enqueued a new job for the same event.
+   *
+   * A business key is used only when every identifier it needs is present: jobs
+   * queued before this deploy carry no `taskId`/`dueDateKey` or `orgId`, and a key
+   * built from undefined parts would collide across unrelated reminders and silently
+   * skip them. Those payloads keep the job-id claim alone, so they still deliver.
    */
   private async sendOnce(
     jobKey: string,
     send: () => Promise<void>,
-    businessKeys: string[] = [],
+    businessKeys: (string | null)[] = [],
   ): Promise<void> {
-    const keys = [jobKey, ...businessKeys];
+    const keys = [jobKey, ...businessKeys.filter((key): key is string => Boolean(key))];
 
-    for (const key of keys) {
-      if (!(await this.claims.claim(key))) {
-        this.logger.log(`Skipping ${jobKey}: side effect ${key} already claimed`, 'EmailProcessor');
-        return;
-      }
+    const { acquired, duplicate } = await this.claims.acquire(keys);
+    if (duplicate) {
+      this.logger.log(
+        `Skipping ${jobKey}: side effect ${keys.join(', ')} already claimed`,
+        'EmailProcessor',
+      );
+      return;
     }
 
     try {
       await send();
     } catch (err: unknown) {
-      return await this.claims.fail(keys, err);
+      return await this.claims.fail(acquired, err);
     }
+
+    await this.claims.complete(acquired);
   }
 
   private async handleDueReminder(data: DueReminderPayload): Promise<void> {
@@ -169,13 +178,27 @@ export class EmailProcessor extends WorkerHost {
   }
 }
 
-/** `due-reminder:<taskId>:<dueDate>` — one reminder per task per due date. */
-export function dueReminderKey(data: Pick<DueReminderPayload, 'taskId' | 'dueDateKey'>): string {
+/**
+ * `due-reminder:<taskId>:<dueDate>` — one reminder per task per due date. `null` when
+ * the payload predates the business key, which would otherwise build `undefined`.
+ */
+export function dueReminderKey(
+  data: Pick<DueReminderPayload, 'taskId' | 'dueDateKey'>,
+): string | null {
+  if (!data.taskId || !data.dueDateKey) return null;
   return `due-reminder:${data.taskId}:${data.dueDateKey}`;
 }
 
-/** `subscription-expiry-warning:<orgId>:<period>` — one warning per org per billing period. */
-export function subscriptionExpiryKey(orgId: string, expiresAt: Date | string): string {
-  const period = new Date(expiresAt).toISOString();
-  return `subscription-expiry-warning:${orgId}:${period}`;
+/**
+ * `subscription-expiry-warning:<orgId>:<period>` — one warning per org per billing
+ * period. `null` when the payload predates the business key.
+ */
+export function subscriptionExpiryKey(
+  orgId: string | undefined,
+  expiresAt: Date | string | undefined,
+): string | null {
+  if (!orgId || !expiresAt) return null;
+  const period = new Date(expiresAt);
+  if (Number.isNaN(period.getTime())) return null;
+  return `subscription-expiry-warning:${orgId}:${period.toISOString()}`;
 }

@@ -2,6 +2,12 @@ export interface ProjectExportJobData {
   projectId: string;
   requesterId: string;
   orgId: string;
+  /**
+   * Identity of this export request, added by `ExportQueueService` and part of the
+   * job id. It makes each new request its own job (and its own claim), while a retry
+   * of the same job keeps the id it was queued with.
+   */
+  requestId: string;
 }
 
 export interface WeeklyTasksReportJobData {

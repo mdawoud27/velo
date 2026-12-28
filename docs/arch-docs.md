@@ -230,7 +230,7 @@ Recorded on 2026-12-27, before the adapter and tenant changes:
 | Production startup and `/health` with local PostgreSQL and Redis | Passed; Nest started and health returned HTTP 200 with both dependencies up |
 | Runtime performance | Not measured |
 
-## Decision: guard queued side effects with a durable claim
+## Decision: guard queued side effects with a durable, leased claim
 
 ### Context
 
@@ -238,7 +238,17 @@ A BullMQ worker can run the same job twice. A retry repeats the job id, and a sc
 
 ### Decision
 
-Every queued side effect is claimed in the database before the effect runs. `SideEffectClaim` holds one row per side effect, keyed by the effect's identity, with the claim's outcome in `result`. The insert is the atomic step: the primary key means a second claim of the same key raises a unique violation, which the service reports as "already done".
+Every queued side effect is claimed in the database before the effect runs. `SideEffectClaim` holds one row per side effect, keyed by the effect's identity, with the claim's state, its lease (`lockedUntil`) and its outcome in `result`.
+
+| State | Lease | Meaning | Claimable again |
+| --- | --- | --- | --- |
+| `PENDING` | `now + lease` | In flight, owned by the worker that took it | Only once the lease has expired |
+| `DONE` | cleared | The effect ran, or may have run; `result` holds its outcome when one exists | No |
+| `RELEASED` | cleared | The effect cannot have landed | Yes, by the next attempt |
+
+All keys for one execution are acquired in a single transaction: either the whole key set is taken or none of it is. On a conflict the rows this invocation took are released again and the row owned by the other worker is left alone, so a duplicate never leaves a claim behind for an effect that never ran. A database error rolls the transaction back, so a partial acquisition leaves nothing.
+
+The lease is two minutes: longer than a normal upload plus email, short enough that a worker that died mid-effect does not block the key until someone notices. A failed release is therefore also recoverable: if the release write itself fails, the lease still frees the key.
 
 Two key layers, because a retry and a re-run are different duplicates:
 
@@ -247,9 +257,15 @@ Two key layers, because a retry and a re-run are different duplicates:
 | Processor, every job type | `email:<jobId>`, `report:<jobId>` | The same job retried after its effect ran |
 | Enqueue site, scheduler-driven work | `due-reminder:<taskId>:<dueDate>`, `subscription-expiry-warning:<orgId>:<period>`, `report:<orgId>:<period>` | A new job enqueued for an event that already happened |
 
-The business key travels in the job payload, so a scheduler re-run builds the same key without any lookup. `period` is the run's business period (`weekly-2026-12-28`, `monthly-2026-12-01`), and `expiresAt` is the billing period for a subscription warning.
+The business key travels in the job payload, so a scheduler re-run builds the same key without any lookup. `period` is the run's business period (`weekly-2026-12-28`, `monthly-2026-12-01`), and `expiresAt` is the billing period for a subscription warning. A business key is used only when every identifier it needs is present: a job queued before those identifiers existed carries no `taskId`/`dueDateKey` or `orgId`, keeps the job-id claim alone, and still delivers, instead of colliding on `due-reminder:undefined:undefined` with every other legacy reminder.
 
-The scheduled-report guard takes the claim before the upload, so a failed email no longer re-uploads or re-sends.
+The on-demand project export carries a per-request discriminator in its job id (`project-export-<projectId>-<requesterId>-<requestId>`). A new request is a new job with a new claim and re-reads the current tasks; a retry of the same job keeps the id it was queued with, so it still collapses onto the claim its first attempt took. Without the discriminator, BullMQ's 50-completed-job retention would let a later request reuse the id of an evicted job and inherit its claim and workbook.
+
+### Preparation, dispatch and publication
+
+The export processor tracks whether the external effect has been dispatched. A failure before dispatch, such as a database read, workbook generation, a progress update or a serialization error, releases the claims, and the retry redoes the preparation. A failure after dispatch goes through the failure classifier below.
+
+After the upload and the email, the result is persisted on the claim before any further fallible bookkeeping. Progress reporting to 100 is non-fatal once the upload has succeeded. If the result cannot be persisted, the claim is released instead of being marked done, so a retry republishes the workbook rather than returning an empty download URL.
 
 ### Failure classification
 
@@ -266,10 +282,14 @@ The scheduled-report guard takes the claim before the upload, so a failed email 
 | Unsupported job type | permanent, fails on attempt 1 | released |
 | Anything unrecognised | retried | kept |
 
-Permanent failures throw BullMQ's `UnrecoverableError`, which stops the job without spending the remaining attempts. A claim is released when the effect cannot have landed, so a retry performs it, and kept when it may have landed, so a retry does not repeat it. The conservative default for an unrecognised error is "may have landed": at most once, never twice.
+A native `fetch` failure wraps the socket error (`TypeError: fetch failed` with the real code on `error.cause`), so the cause chain is inspected, up to five levels, before an error is called unrecognised. Otherwise a connection that never opened would keep its claim and block the retry.
+
+Permanent failures throw BullMQ's `UnrecoverableError`, which stops the job without spending the remaining attempts. A claim is released when the effect cannot have landed, so a retry performs it, and kept, marked `DONE`, when it may have landed, so a retry does not repeat it even after the lease would have expired. The conservative default for an unrecognised error is "may have landed": at most once, never twice.
 
 ### Consequences
 
-- A duplicate that skips the effect returns the recorded result from the claim (`result`), so a polled export still has its download URL. When a concurrent duplicate skips before the winner records its result, the skipped job returns an empty `downloadUrl`.
+- A duplicate that skips the effect returns the recorded result from the claim (`result`), so a polled export still has its download URL. When a duplicate skips before the winner records its result, the skipped job returns an empty `downloadUrl`.
+- A report upload that succeeds and whose email then fails with a connection error re-uploads on the retry, leaving an orphaned file, because upload completion is not persisted separately from the email. The email itself is still sent at most once: the connection never opened, so the first attempt did not send it, and only the retry's claim sends it.
+- A worker that dies mid-effect blocks its key until the lease expires; a retry inside the lease window skips the effect and returns no result.
 - The claim table grows by one row per side effect; nothing prunes it yet.
 - Realtime eviction is not covered: its intent still needs to commit with the membership delete, which is the outbox half of the issue.

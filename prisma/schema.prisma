@@ -343,16 +343,31 @@ enum Priority {
   URGENT
 }
 
+/// Whether a claim is in flight, finished, or was given back.
+/// `PENDING` holds a lease (`lockedUntil`); `DONE` is terminal and is never taken
+/// over; `RELEASED` is claimable again by the next attempt.
+enum SideEffectClaimState {
+  PENDING
+  DONE
+  RELEASED
+}
+
 /// Durable record that a queued side effect (an email send, a report upload) has
 /// been claimed, so a retried or duplicated job does not perform it twice.
-/// A row present means the effect is done or in flight. The key is the dedupe
-/// identity: the job id for a retry of the same job, and a business identifier for
-/// a re-run that creates a new job. `result` keeps the outcome a skipped duplicate
-/// must still return (the export download URL), and is written after the effect.
+/// The key is the dedupe identity: the job id for a retry of the same job, and a
+/// business identifier for a re-run that creates a new job. A claim is taken with
+/// a lease before the effect runs, so a worker that dies mid-effect does not block
+/// the key forever; an expired lease, or a released claim, can be taken over.
+/// `result` keeps the outcome a skipped duplicate must still return (the export
+/// download URL), and is written only together with `state = DONE`.
 model SideEffectClaim {
-  key       String   @id
-  result    String?
-  createdAt DateTime @default(now())
+  key         String              @id
+  state       SideEffectClaimState @default(PENDING)
+  /// When the current owner's lease ends; null once the claim is done or released.
+  lockedUntil DateTime?
+  result      String?
+  createdAt   DateTime            @default(now())
 
   @@index([createdAt])
+  @@index([state, lockedUntil])
 }
