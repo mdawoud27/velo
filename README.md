@@ -38,6 +38,18 @@ See [Architecture and verified baseline](./docs/arch-docs.md) for the current ru
 - **Team Management** - Organize users into teams within organizations
 - **Member Invitations** - Invite and manage organization members
 
+### Multi-Tenancy & Authorization
+
+Organizations own teams, teams own projects, projects own tasks. PostgreSQL row-level security is not configured, so isolation depends on checks in the application:
+
+- **Service-Level Checks** - Tenant operations resolve the organization, team, and project chain with `deletedAt: null` and require an organization membership before touching a row
+- **Roles After Membership** - Org `OWNER` and `ADMIN` pass, otherwise a team `LEAD`, otherwise an explicit project membership; a missing membership is rejected instead of falling through to the lower-level checks
+- **Billing Restricted to Owners** - Checkout and portal sessions require the organization `OWNER`; subscription status requires current membership
+- **Tenant-Scoped Cache Keys** - Cached responses are keyed by user and organization scope, so one member's cached response is never served to another
+- **Tenant-Checked Socket Rooms** - Room joins run the same membership chain as HTTP requests before a socket can receive organization, team, or project events
+
+How these rules are applied, and what remains best-effort, is in [`docs/arch-docs.md`](./docs/arch-docs.md) and [`docs/decisions/`](./docs/decisions).
+
 ### Projects & Tasks
 
 - **Project Lifecycle** - Create, update, and archive projects
@@ -49,9 +61,11 @@ See [Architecture and verified baseline](./docs/arch-docs.md) for the current ru
 
 ### Real-Time
 
-- **Live Updates** - WebSocket-powered real-time notifications and events via Socket.IO
-- **Socket.IO Rooms** - Authenticated user rooms and membership-checked organization, team, and project rooms; broadcasts are local to one application instance
-- **Personal Notification Channel** - Per-user room for push-style in-app notifications
+- **Live Updates** - WebSocket-powered real-time notifications and events via Socket.IO, authenticated with the access token at handshake
+- **Shared Room Delivery** - Every instance runs the official `@socket.io/redis-adapter`, so room broadcasts, remote socket lookups, and room evictions reach sockets connected to any instance
+- **Tenant-Checked Rooms** - `join:org`, `join:team`, and `join:project` verify non-deleted organization membership before a socket enters a room; `leave:*` only leaves a room the socket is in and acknowledges every request
+- **Personal Notification Channel** - Per-user `user:{id}` room for push-style in-app notifications, delivered across instances by the same adapter
+- **Best-Effort Delivery** - Room events are fire-and-forget emits with no queue, acknowledgement, or replay; a socket that is disconnected when an event is published does not receive it
 
 ### Comments & Discussions
 
@@ -124,7 +138,8 @@ See [Architecture and verified baseline](./docs/arch-docs.md) for the current ru
 ### Real-Time & Caching
 
 - **Socket.IO** - WebSocket server for real-time features
-- **Redis** - Sessions, caching, idempotency, and BullMQ; Socket.IO cross-instance room broadcasts are not configured
+- **@socket.io/redis-adapter** - Shares room broadcasts, socket lookups, and evictions between instances over Redis Pub/Sub
+- **Redis** - Sessions, caching, idempotency, and BullMQ
 
 ### Storage & Media
 
@@ -231,7 +246,7 @@ The API is documented with Swagger. Once the server is running, visit:
 
 All routes are versioned under the `/api/v1` prefix (the root and `/health` are excluded).
 
-Want more detail? The full endpoint list, WebSocket events, ERD, and Prisma schema all live in [`docs/`](./docs). Start with [`docs/README.md`](./docs/README.md).
+Want more detail? The endpoint list, ERD, Prisma schema, architecture diagrams, and decision notes all live in [`docs/`](./docs). Start with [`docs/README.md`](./docs/README.md).
 
 ## Docker
 
