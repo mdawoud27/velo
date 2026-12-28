@@ -1,4 +1,4 @@
-import { UnrecoverableError } from 'bullmq';
+import { DelayedError, UnrecoverableError } from 'bullmq';
 import { EmailProcessor } from './email.processor';
 import { EmailJobType } from '../constants/constants';
 import { SideEffectClaimService } from '../services/side-effect-claim.service';
@@ -81,6 +81,9 @@ describe('EmailProcessor', () => {
         id: 'job-1',
         name: EmailJobType.WELCOME,
         data: { to: 'a@b.com', name: 'Alice' },
+        token: 'worker-token',
+        moveToDelayed: jest.fn().mockResolvedValue(undefined),
+        log: jest.fn().mockResolvedValue(1),
       }) as any;
 
     it('does not send twice when the effect succeeded and the processor threw', async () => {
@@ -100,17 +103,54 @@ describe('EmailProcessor', () => {
       expect(prisma.rows.get('email:job-1')?.state).toBe('UNCERTAIN');
     });
 
-    it('throws a retryable error instead of completing while another worker holds the lease', async () => {
+    it('delays the job until the holding lease ends instead of failing the attempt', async () => {
       // Another worker took the claim and its lease is still running.
-      await expect(claims.claim('email:job-1')).resolves.toBe('acquired');
+      await expect(claims.claim('email:job-1', { leaseMs: 60_000 })).resolves.toBe('acquired');
+      const leaseEnd = prisma.rows.get('email:job-1')?.lockedUntil;
+      const job = welcomeJob();
 
-      await expect(processor.process(welcomeJob())).rejects.toThrow(
-        /is still owned by another worker/,
+      await expect(processor.process(job)).rejects.toBeInstanceOf(DelayedError);
+
+      expect(job.moveToDelayed).toHaveBeenCalledWith(leaseEnd?.getTime(), 'worker-token');
+      expect(job.log).toHaveBeenCalledWith(
+        expect.stringMatching(/is still owned by another worker/),
       );
 
       expect(mail.sendWelcomeEmail).not.toHaveBeenCalled();
       // The other worker's row is untouched, so it still completes its own send.
       expect(prisma.rows.get('email:job-1')?.state).toBe('PENDING');
+    });
+
+    it('writes the dispatch marker before the send', async () => {
+      mail.sendWelcomeEmail.mockImplementationOnce(async () => {
+        expect(prisma.rows.get('email:job-1')?.dispatchedAt).toBeInstanceOf(Date);
+      });
+
+      await processor.process(welcomeJob());
+
+      expect(mail.sendWelcomeEmail).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not send when the dispatch marker cannot be written', async () => {
+      jest.spyOn(claims, 'markDispatched').mockRejectedValueOnce(new Error('database down'));
+
+      await expect(processor.process(welcomeJob())).rejects.toThrow('database down');
+
+      expect(mail.sendWelcomeEmail).not.toHaveBeenCalled();
+    });
+
+    it('never repeats a send whose dispatched worker died before completing', async () => {
+      const { acquired, token } = await claims.acquire(['email:job-1'], {
+        now: new Date(Date.now() - 10 * 60 * 1000),
+      });
+      await claims.markDispatched(acquired, token);
+
+      await expect(processor.process(welcomeJob())).rejects.toThrow(
+        /may have completed side effect email:job-1/,
+      );
+
+      expect(mail.sendWelcomeEmail).not.toHaveBeenCalled();
+      expect(prisma.rows.get('email:job-1')?.state).toBe('UNCERTAIN');
     });
 
     it('takes over an expired lease and sends', async () => {

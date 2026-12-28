@@ -1,4 +1,5 @@
 import { INestApplication } from '@nestjs/common';
+import { DelayedError } from 'bullmq';
 import { createTestApp } from './support/test-app';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { resetDatabase } from './support/db.helper';
@@ -56,7 +57,10 @@ describe('Queued side effects (e2e)', () => {
     id,
     name: ExportJobType.WEEKLY_TASKS_REPORT,
     data: reportData,
+    token: 'worker-token',
     updateProgress: async () => undefined,
+    moveToDelayed: jest.fn().mockResolvedValue(undefined),
+    log: jest.fn().mockResolvedValue(1),
   });
 
   it('uploads and emails once when the email fails after the upload and the job is re-run', async () => {
@@ -191,6 +195,60 @@ describe('Queued side effects (e2e)', () => {
         claims.claim('email:lease-3', { now: new Date(start.getTime() + 59_000), leaseMs: 60_000 }),
       ).resolves.toBe('held');
     });
+  });
+
+  it('delays the job while another worker holds the claim, then runs the effect once after the lease ends', async () => {
+    const cloudinary = {
+      uploadBuffer: jest.fn().mockResolvedValue({ secureUrl: 'https://cdn.example.com/r.xlsx' }),
+    };
+    const mailer = { sendReportEmail: jest.fn().mockResolvedValue(undefined) };
+    const processor = makeExportProcessor(cloudinary, mailer);
+
+    // Another worker's lease on the business key ends half a second from now.
+    const start = new Date(Date.now() - 500);
+    await expect(claims.claim(BID_KEY, { now: start, leaseMs: 1000 })).resolves.toBe('acquired');
+    const leaseEnd = start.getTime() + 1000;
+
+    const job = reportJob('job-delayed');
+    const error = await processor.process(job as any).catch((err: unknown) => err);
+
+    // The job is delayed until the lease ends instead of burning an attempt: only
+    // DelayedError keeps the attempt count, and a plain error would fail the job.
+    expect(error).toBeInstanceOf(DelayedError);
+    expect(job.moveToDelayed).toHaveBeenCalledWith(leaseEnd, 'worker-token');
+    expect(cloudinary.uploadBuffer).not.toHaveBeenCalled();
+
+    await new Promise((resolve) => setTimeout(resolve, Math.max(0, leaseEnd - Date.now()) + 150));
+
+    const retried = reportJob('job-delayed');
+    const result = await processor.process(retried as any);
+
+    expect(result.downloadUrl).toBe('https://cdn.example.com/r.xlsx');
+    expect(cloudinary.uploadBuffer).toHaveBeenCalledTimes(1);
+    expect(mailer.sendReportEmail).toHaveBeenCalledTimes(1);
+  });
+
+  it('never repeats an effect whose dispatch marker survived a worker that died', async () => {
+    const cloudinary = { uploadBuffer: jest.fn() };
+    const mailer = { sendReportEmail: jest.fn() };
+    const processor = makeExportProcessor(cloudinary, mailer);
+
+    // A worker took the claim, dispatched the upload, and died before completing it.
+    const { acquired, token } = await claims.acquire(['report:job-dead'], {
+      now: new Date(Date.now() - DEFAULT_CLAIM_LEASE_MS * 5),
+    });
+    await claims.markDispatched(acquired, token);
+
+    await expect(processor.process(reportJob('job-dead') as any)).rejects.toThrow(
+      /may have completed side effect report:job-dead/,
+    );
+
+    // The provider is not called again, and the row records why.
+    expect(cloudinary.uploadBuffer).not.toHaveBeenCalled();
+    expect(mailer.sendReportEmail).not.toHaveBeenCalled();
+    const row = await prisma.sideEffectClaim.findUnique({ where: { key: 'report:job-dead' } });
+    expect(row?.state).toBe('UNCERTAIN');
+    expect(row?.dispatchedAt).toBeInstanceOf(Date);
   });
 
   it('throws instead of completing while another worker still holds the lease', async () => {

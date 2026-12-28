@@ -1,4 +1,4 @@
-import { UnrecoverableError } from 'bullmq';
+import { DelayedError, UnrecoverableError } from 'bullmq';
 import { ExportProcessor } from './export.processor';
 import { ExportJobType } from '../constants/constants';
 import { SideEffectClaimService } from '../services/side-effect-claim.service';
@@ -66,7 +66,10 @@ function makeJob(name: string, data: any, id = 'job-1') {
     id,
     name,
     data,
+    token: 'worker-token',
     updateProgress: jest.fn().mockResolvedValue(undefined),
+    moveToDelayed: jest.fn().mockResolvedValue(undefined),
+    log: jest.fn().mockResolvedValue(1),
   } as any;
 }
 
@@ -186,19 +189,71 @@ describe('ExportProcessor', () => {
       expect(claimsPrisma.rows.get('report:job-1')?.state).toBe('UNCERTAIN');
     });
 
-    it('throws a retryable error instead of completing while another worker holds the lease', async () => {
+    it('delays the job until the holding lease ends instead of failing the attempt', async () => {
       // A concurrent worker owns the business key for this org and period.
-      await expect(claims.claim('report:o-1:weekly-2026-12-28')).resolves.toBe('acquired');
+      await expect(claims.claim('report:o-1:weekly-2026-12-28', { leaseMs: 60_000 })).resolves.toBe(
+        'acquired',
+      );
+      const leaseEnd = claimsPrisma.rows.get('report:o-1:weekly-2026-12-28')?.lockedUntil;
+      const job = makeJob(ExportJobType.WEEKLY_TASKS_REPORT, weeklyData);
 
-      await expect(
-        processor.process(makeJob(ExportJobType.WEEKLY_TASKS_REPORT, weeklyData)),
-      ).rejects.toThrow(/is still owned by another worker/);
+      await expect(processor.process(job)).rejects.toBeInstanceOf(DelayedError);
+
+      // Delayed until the other lease ends, so no attempt is consumed and the job is
+      // not failed with the short backoff long before that lease expires.
+      expect(job.moveToDelayed).toHaveBeenCalledWith(leaseEnd?.getTime(), 'worker-token');
+      expect(job.log).toHaveBeenCalledWith(
+        expect.stringMatching(/is still owned by another worker/),
+      );
 
       expect(cloudinary.uploadBuffer).not.toHaveBeenCalled();
       expect(mailer.sendReportEmail).not.toHaveBeenCalled();
       // This job's own claim is given back, so a later attempt is not blocked by it.
       expect(claimsPrisma.rows.get('report:job-1')?.state).toBe('RELEASED');
       expect(claimsPrisma.rows.get('report:o-1:weekly-2026-12-28')?.state).toBe('PENDING');
+    });
+
+    it('writes the dispatch marker before the upload', async () => {
+      cloudinary.uploadBuffer.mockImplementationOnce(async () => {
+        // Visible to another worker before the provider call is made.
+        expect(claimsPrisma.rows.get('report:job-1')?.dispatchedAt).toBeInstanceOf(Date);
+        return { secureUrl: 'https://cdn.example.com/file.xlsx' };
+      });
+
+      await processor.process(makeJob(ExportJobType.WEEKLY_TASKS_REPORT, weeklyData));
+
+      expect(cloudinary.uploadBuffer).toHaveBeenCalledTimes(1);
+      expect(claimsPrisma.rows.get('report:job-1')?.state).toBe('DONE');
+    });
+
+    it('refuses to dispatch when the marker cannot be written', async () => {
+      jest.spyOn(claims, 'markDispatched').mockRejectedValueOnce(new Error('database down'));
+
+      await expect(
+        processor.process(makeJob(ExportJobType.WEEKLY_TASKS_REPORT, weeklyData)),
+      ).rejects.toThrow('database down');
+
+      // Nothing left the process, so the claim is given back for the retry.
+      expect(cloudinary.uploadBuffer).not.toHaveBeenCalled();
+      expect(claimsPrisma.rows.get('report:job-1')?.state).toBe('RELEASED');
+    });
+
+    it('never repeats an effect whose dispatched worker died before completing', async () => {
+      // A worker took the claim, dispatched the upload and died before recording it.
+      const { acquired, token } = await claims.acquire(['report:job-1'], {
+        now: new Date(Date.now() - 10 * 60 * 1000),
+      });
+      await claims.markDispatched(acquired, token);
+
+      await expect(
+        processor.process(makeJob(ExportJobType.WEEKLY_TASKS_REPORT, weeklyData)),
+      ).rejects.toThrow(/may have completed side effect report:job-1/);
+
+      expect(cloudinary.uploadBuffer).not.toHaveBeenCalled();
+      expect(claimsPrisma.rows.get('report:job-1')).toMatchObject({
+        state: 'UNCERTAIN',
+        lockedUntil: null,
+      });
     });
 
     it('takes over an expired lease and runs the effect', async () => {
@@ -226,24 +281,29 @@ describe('ExportProcessor', () => {
       expect(cloudinary.uploadBuffer).not.toHaveBeenCalled();
     });
 
-    it('does not report success when another worker takes the claim over during the upload', async () => {
+    it('does not let another worker take the claim over while the upload is in flight', async () => {
+      let otherOutcome: string | undefined;
       cloudinary.uploadBuffer.mockImplementationOnce(async () => {
-        // The lease runs out while this attempt is uploading, and a second worker
-        // takes the claim over.
-        await claims.acquire(['report:job-1', 'report:o-1:weekly-2026-12-28'], {
+        // Another worker arrives while this upload is in flight and finds the lease
+        // expired. The dispatch marker says the call was made, so it must not take the
+        // claim over and repeat the upload.
+        const other = await claims.acquire(['report:job-1', 'report:o-1:weekly-2026-12-28'], {
           now: new Date(Date.now() + 10 * 60 * 1000),
         });
+        otherOutcome = other.outcome;
         return { secureUrl: 'https://cdn.example.com/file.xlsx' };
       });
 
-      await expect(
-        processor.process(makeJob(ExportJobType.WEEKLY_TASKS_REPORT, weeklyData)),
-      ).rejects.toThrow(/Lost the lease on side effect report:job-1/);
+      const result = await processor.process(
+        makeJob(ExportJobType.WEEKLY_TASKS_REPORT, weeklyData),
+      );
 
-      // The new owner's row is untouched: no result was written over it.
+      expect(otherOutcome).toBe('uncertain');
+      expect(result.downloadUrl).toBe('https://cdn.example.com/file.xlsx');
+      // The worker that made the call records its result on the claim it still owns.
       expect(claimsPrisma.rows.get('report:job-1')).toMatchObject({
-        state: 'PENDING',
-        result: null,
+        state: 'DONE',
+        result: expect.stringContaining('https://cdn.example.com/file.xlsx'),
       });
     });
 

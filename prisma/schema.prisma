@@ -371,8 +371,11 @@ model SideEffectClaim {
   /// When the current owner's lease ends; null once the claim is done or released.
   lockedUntil DateTime?
   /// Ownership token of the worker that took the current lease.
-  ownerToken  String?
-  result      String?
+  ownerToken   String?
+  /// Written in its own update immediately before the provider call. An expired claim
+  /// that carries it is never taken over: the call may have reached the provider.
+  dispatchedAt DateTime?
+  result       String?
   createdAt   DateTime            @default(now())
 
   @@index([createdAt])

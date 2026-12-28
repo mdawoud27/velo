@@ -10,6 +10,7 @@ export interface ClaimRow {
   state: ClaimState;
   lockedUntil: Date | null;
   ownerToken: string | null;
+  dispatchedAt: Date | null;
   result: string | null;
 }
 
@@ -19,6 +20,7 @@ type Where = {
   ownerToken?: string;
   OR?: Where[];
   lockedUntil?: null | { lt?: Date };
+  dispatchedAt?: null | { not?: Date | null };
 };
 
 export function uniqueViolation(key: string): Error {
@@ -47,6 +49,14 @@ function matchesScalars(row: ClaimRow, where: Where): boolean {
   }
 
   if (where.ownerToken !== undefined && row.ownerToken !== where.ownerToken) return false;
+
+  if (where.dispatchedAt !== undefined) {
+    if (where.dispatchedAt === null) {
+      if (row.dispatchedAt !== null) return false;
+    } else if ('not' in where.dispatchedAt && row.dispatchedAt === where.dispatchedAt.not) {
+      return false;
+    }
+  }
 
   if (where.lockedUntil !== undefined) {
     if (where.lockedUntil === null) {
@@ -80,6 +90,7 @@ export function makeClaimPrisma() {
           state: data.state ?? 'PENDING',
           lockedUntil: data.lockedUntil ?? null,
           ownerToken: data.ownerToken ?? null,
+          dispatchedAt: data.dispatchedAt ?? null,
           result: data.result ?? null,
         };
         rows.set(row.key, row);
@@ -103,6 +114,7 @@ export function makeClaimPrisma() {
             state: item.state ?? 'PENDING',
             lockedUntil: item.lockedUntil ?? null,
             ownerToken: item.ownerToken ?? null,
+            dispatchedAt: item.dispatchedAt ?? null,
             result: item.result ?? null,
           });
           count += 1;
@@ -116,6 +128,7 @@ export function makeClaimPrisma() {
           if (data.state !== undefined) row.state = data.state;
           if (data.lockedUntil !== undefined) row.lockedUntil = data.lockedUntil;
           if (data.ownerToken !== undefined) row.ownerToken = data.ownerToken;
+          if (data.dispatchedAt !== undefined) row.dispatchedAt = data.dispatchedAt;
           if (data.result !== undefined) row.result = data.result;
           count += 1;
         }

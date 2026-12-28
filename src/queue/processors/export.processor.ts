@@ -19,14 +19,18 @@ import { LoggerService } from 'src/logger/logger.service';
 import { SideEffectClaimService } from 'src/queue/services/side-effect-claim.service';
 import { permanentJobError } from '../utils/failure-classification';
 import {
-  claimHeldError,
   claimUncertainError,
+  delayHeldClaim,
   exportClaimKey,
   leaseLostError,
 } from '../utils/claim-errors';
 
-/** Called once the external effect (the upload) is about to be dispatched. */
-type MarkDispatched = () => void;
+/**
+ * Called once the external effect (the upload) is about to be dispatched. It records
+ * the dispatch marker first and rejects when that write fails, so the upload is not
+ * attempted under a claim that says nothing about it.
+ */
+type MarkDispatched = () => Promise<void>;
 
 @Processor(EXPORT_QUEUE)
 export class ExportProcessor extends WorkerHost {
@@ -117,7 +121,7 @@ export class ExportProcessor extends WorkerHost {
 
       const buffer = await workbookToBuffer(workbook);
 
-      markDispatched();
+      await markDispatched();
       const result = await this.cloudinary.uploadBuffer(
         buffer,
         filename,
@@ -192,7 +196,7 @@ export class ExportProcessor extends WorkerHost {
 
       const buffer = await workbookToBuffer(workbook);
 
-      markDispatched();
+      await markDispatched();
       const { downloadUrl } = await this.uploadAndNotify(
         buffer,
         filename,
@@ -290,7 +294,7 @@ export class ExportProcessor extends WorkerHost {
 
       const buffer = await workbookToBuffer(workbook);
 
-      markDispatched();
+      await markDispatched();
       const { downloadUrl } = await this.uploadAndNotify(
         buffer,
         filename,
@@ -403,7 +407,7 @@ export class ExportProcessor extends WorkerHost {
 
       const buffer = await workbookToBuffer(workbook);
 
-      markDispatched();
+      await markDispatched();
       const { downloadUrl } = await this.uploadAndNotify(
         buffer,
         filename,
@@ -450,8 +454,9 @@ export class ExportProcessor extends WorkerHost {
    * uncertain when it may have.
    *
    * A key set that is not this invocation's to run never completes the job: a live
-   * lease throws a retryable error, a done claim returns the recorded outcome, and an
-   * uncertain one fails the job instead of publishing an empty download URL.
+   * lease delays the job until that lease ends without consuming an attempt, a done
+   * claim returns the recorded outcome, and an uncertain one fails the job instead of
+   * publishing an empty download URL.
    */
   private async runGuarded(
     job: Job,
@@ -465,7 +470,8 @@ export class ExportProcessor extends WorkerHost {
       return await this.claimedResult(keys);
     }
 
-    if (acquisition.outcome === 'held') throw claimHeldError(keys, acquisition.heldUntil);
+    if (acquisition.outcome === 'held')
+      return await delayHeldClaim(job, keys, acquisition.heldUntil);
     if (acquisition.outcome === 'uncertain') throw claimUncertainError(keys);
 
     const token = acquisition.token;
@@ -473,7 +479,11 @@ export class ExportProcessor extends WorkerHost {
     let result: ExportJobResult;
 
     try {
-      result = await produce(() => {
+      result = await produce(async () => {
+        // The marker is written immediately before the provider call. When that write
+        // fails nothing is dispatched and the claim is released below, so a retry
+        // redoes the preparation instead of skipping an effect that never ran.
+        await this.claims.markDispatched(acquisition.acquired, token);
         dispatched = true;
       });
     } catch (err: unknown) {

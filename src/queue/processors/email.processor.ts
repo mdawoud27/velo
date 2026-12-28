@@ -6,7 +6,7 @@ import { EmailJob } from '../types';
 import { DueReminderPayload } from '../interfaces';
 import { SideEffectClaimService } from '../services/side-effect-claim.service';
 import { permanentJobError } from '../utils/failure-classification';
-import { claimHeldError, claimUncertainError } from '../utils/claim-errors';
+import { claimUncertainError, delayHeldClaim } from '../utils/claim-errors';
 
 @Processor(EMAIL_QUEUE, { concurrency: 5 })
 export class EmailProcessor extends WorkerHost {
@@ -27,23 +27,25 @@ export class EmailProcessor extends WorkerHost {
 
     switch (job.name) {
       case EmailJobType.WELCOME:
-        await this.sendOnce(jobKey, () => this.mail.sendWelcomeEmail(job.data.to, job.data.name));
+        await this.sendOnce(job, jobKey, () =>
+          this.mail.sendWelcomeEmail(job.data.to, job.data.name),
+        );
         break;
 
       case EmailJobType.VERIFY_EMAIL:
-        await this.sendOnce(jobKey, () =>
+        await this.sendOnce(job, jobKey, () =>
           this.mail.sendVerifyEmail(job.data.to, job.data.name, job.data.verificationUrl),
         );
         break;
 
       case EmailJobType.PASSWORD_RESET:
-        await this.sendOnce(jobKey, () =>
+        await this.sendOnce(job, jobKey, () =>
           this.mail.sendPasswordResetEmail(job.data.to, job.data.name, job.data.resetUrl),
         );
         break;
 
       case EmailJobType.INVITATION:
-        await this.sendOnce(jobKey, () =>
+        await this.sendOnce(job, jobKey, () =>
           this.mail.sendInvitationEmail(
             job.data.to,
             job.data.orgName,
@@ -56,7 +58,7 @@ export class EmailProcessor extends WorkerHost {
         break;
 
       case EmailJobType.TASK_ASSIGNED:
-        await this.sendOnce(jobKey, () =>
+        await this.sendOnce(job, jobKey, () =>
           this.mail.sendTaskAssignedEmail(
             job.data.to,
             job.data.name,
@@ -67,7 +69,7 @@ export class EmailProcessor extends WorkerHost {
         break;
 
       case EmailJobType.MENTION:
-        await this.sendOnce(jobKey, () =>
+        await this.sendOnce(job, jobKey, () =>
           this.mail.sendMentionEmail(
             job.data.to,
             job.data.name,
@@ -80,7 +82,7 @@ export class EmailProcessor extends WorkerHost {
         break;
 
       case EmailJobType.COMMENT:
-        await this.sendOnce(jobKey, () =>
+        await this.sendOnce(job, jobKey, () =>
           this.mail.sendCommentEmail(
             job.data.to,
             job.data.name,
@@ -93,13 +95,14 @@ export class EmailProcessor extends WorkerHost {
         break;
 
       case EmailJobType.DUE_REMINDER:
-        await this.sendOnce(jobKey, () => this.handleDueReminder(job.data), [
+        await this.sendOnce(job, jobKey, () => this.handleDueReminder(job.data), [
           dueReminderKey(job.data),
         ]);
         break;
 
       case EmailJobType.SUBSCRIPTION_EXPIRY_WARNING:
         await this.sendOnce(
+          job,
           jobKey,
           () =>
             this.mail.sendSubscriptionExpiryWarningEmail(
@@ -144,10 +147,13 @@ export class EmailProcessor extends WorkerHost {
    * skip them. Those payloads keep the job-id claim alone, so they still deliver.
    *
    * The job never completes without its send: a claim still owned by another worker's
-   * lease throws a retryable error, and one whose outcome an earlier attempt never
-   * recorded fails loudly instead of reporting a send that may not have happened.
+   * lease delays the job until that lease ends without consuming an attempt, and one
+   * whose outcome an earlier attempt never recorded fails loudly instead of reporting a
+   * send that may not have happened. The dispatch marker is written before the send, so
+   * a worker that dies after the provider call leaves a claim that is never taken over.
    */
   private async sendOnce(
+    job: EmailJob,
     jobKey: string,
     send: () => Promise<void>,
     businessKeys: (string | null)[] = [],
@@ -164,8 +170,12 @@ export class EmailProcessor extends WorkerHost {
       return;
     }
 
-    if (acquisition.outcome === 'held') throw claimHeldError(keys, acquisition.heldUntil);
+    if (acquisition.outcome === 'held')
+      return await delayHeldClaim(job, keys, acquisition.heldUntil);
     if (acquisition.outcome === 'uncertain') throw claimUncertainError(keys);
+
+    // Written in its own update before the send; a failed write means no send.
+    await this.claims.markDispatched(acquisition.acquired, acquisition.token);
 
     try {
       await send();

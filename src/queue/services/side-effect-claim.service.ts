@@ -84,9 +84,16 @@ type TakeOutcome =
  * | Call       | State after | Lease   | Claimable again         |
  * | ---------- | ----------- | ------- | ----------------------- |
  * | `acquire`  | `PENDING`   | now + lease | no, until the lease ends |
+ * | `markDispatched` | `PENDING` | unchanged | no, and never again: an expired claim with a dispatch marker goes `UNCERTAIN` |
  * | `complete` | `DONE`      | cleared | no                      |
  * | `release`  | `RELEASED`  | cleared | yes                     |
  * | `fail`     | `UNCERTAIN` when the effect may have landed, `RELEASED` when it cannot have | cleared | `UNCERTAIN` never; `RELEASED` yes |
+ *
+ * A lease alone cannot separate a worker that died before the provider call from one
+ * that died after it. `markDispatched` records that boundary, so an expired claim is
+ * taken over only when nothing was dispatched; one that was is moved to `UNCERTAIN`
+ * and the job stops. That is the honest boundary: once the call is in flight the
+ * system cannot know whether it landed, so it stops rather than guesses.
  */
 @Injectable()
 export class SideEffectClaimService {
@@ -159,6 +166,27 @@ export class SideEffectClaimService {
 
       return { outcome: 'acquired', acquired, existing: [], token, heldUntil: null };
     });
+  }
+
+  /**
+   * Records that the provider call is about to be made. The write is its own statement
+   * and the caller must not dispatch if it fails: a call made without the marker looks
+   * exactly like one that never left, and the retry after the lease expires would
+   * repeat the effect.
+   *
+   * A zero-row update means this token no longer owns the claim, so the caller is about
+   * to make a provider call it does not own and must stop instead.
+   */
+  async markDispatched(key: string | string[], token: string): Promise<void> {
+    const keys = this.toList(key);
+    if (keys.length === 0) return;
+
+    const { count } = await this.prisma.sideEffectClaim.updateMany({
+      where: { key: { in: keys }, ownerToken: token, state: SideEffectClaimState.PENDING },
+      data: { dispatchedAt: new Date() },
+    });
+
+    if (count !== keys.length) throw leaseLostError(keys);
   }
 
   /**
@@ -317,20 +345,42 @@ export class SideEffectClaimService {
       where: {
         key,
         OR: [
+          // A released claim was given back before its effect landed, so it may run
+          // again whatever marker an earlier dispatch left behind.
           { state: SideEffectClaimState.RELEASED },
           // A pending row with no lease cannot belong to a live worker.
-          { state: SideEffectClaimState.PENDING, lockedUntil: null },
-          { state: SideEffectClaimState.PENDING, lockedUntil: { lt: now } },
+          { state: SideEffectClaimState.PENDING, lockedUntil: null, dispatchedAt: null },
+          // An expired lease is only abandoned if nothing was dispatched under it: a
+          // worker that died before the provider call left no marker, and one that died
+          // after it left the marker handled below.
+          { state: SideEffectClaimState.PENDING, lockedUntil: { lt: now }, dispatchedAt: null },
         ],
       },
       data: {
         state: SideEffectClaimState.PENDING,
         lockedUntil: leaseEnd,
         ownerToken: token,
+        dispatchedAt: null,
         result: null,
       },
     });
     if (takeover.count === 1) return { status: 'acquired' };
+
+    // The lease ran out on a claim whose provider call was dispatched, so no live
+    // worker is left to report whether it landed. Taking it over could replay an email
+    // or an upload, so the row is recorded uncertain and the job fails with that
+    // reason instead. This is the honest boundary: a call in flight may or may not
+    // have been received, and the system stops rather than guesses.
+    const abandoned = await tx.sideEffectClaim.updateMany({
+      where: {
+        key,
+        state: SideEffectClaimState.PENDING,
+        dispatchedAt: { not: null },
+        OR: [{ lockedUntil: null }, { lockedUntil: { lt: now } }],
+      },
+      data: { state: SideEffectClaimState.UNCERTAIN, lockedUntil: null },
+    });
+    if (abandoned.count === 1) return { status: 'uncertain' };
 
     // The row exists and was not takeable, so report which case it is instead of
     // treating every taken key as a finished one.

@@ -41,6 +41,40 @@ describe('SideEffectClaimService', () => {
     expect(prisma.rows.get('report:1')).toMatchObject({ state: 'DONE', lockedUntil: null });
   });
 
+  it('records the dispatch marker on the claim it owns', async () => {
+    const { acquired, token } = await service.acquire(['email:1'], { now: NOW, leaseMs: LEASE_MS });
+
+    await service.markDispatched(acquired, token);
+
+    expect(prisma.rows.get('email:1')?.dispatchedAt).toBeInstanceOf(Date);
+  });
+
+  it('refuses to mark a claim another worker took over', async () => {
+    const stale = await service.acquire(['email:1'], { now: NOW, leaseMs: LEASE_MS });
+    const current = await service.acquire(['email:1'], { now: LATER, leaseMs: LEASE_MS });
+    expect(current.outcome).toBe('acquired');
+
+    await expect(service.markDispatched(stale.acquired, stale.token)).rejects.toThrow(
+      /Lost the lease on side effect email:1/,
+    );
+    expect(prisma.rows.get('email:1')?.dispatchedAt).toBeNull();
+  });
+
+  it('never takes over an expired claim whose effect was dispatched, and marks it uncertain', async () => {
+    const { acquired, token } = await service.acquire(['email:1'], { now: NOW, leaseMs: LEASE_MS });
+    await service.markDispatched(acquired, token);
+
+    // The worker died after the send and before completing: the lease ran out.
+    await expect(service.claim('email:1', { now: LATER, leaseMs: LEASE_MS })).resolves.toBe(
+      'uncertain',
+    );
+
+    const row = prisma.rows.get('email:1');
+    expect(row).toMatchObject({ state: 'UNCERTAIN', lockedUntil: null });
+    // The marker stays: it is the record that the call was made.
+    expect(row?.dispatchedAt).toBeInstanceOf(Date);
+  });
+
   it('lets another worker take over a claim whose lease has expired', async () => {
     await service.claim('report:1', { now: NOW, leaseMs: LEASE_MS });
 
