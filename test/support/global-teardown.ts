@@ -25,6 +25,7 @@ export default async function globalTeardown() {
       DELETE FROM "Notification";
       DELETE FROM "AuditLog";
       DELETE FROM "StripeEvent";
+      DELETE FROM "SideEffectClaim";
       DELETE FROM "Task";
       DELETE FROM "ProjectMember";
       DELETE FROM "Project";

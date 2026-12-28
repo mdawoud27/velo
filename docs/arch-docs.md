@@ -229,3 +229,47 @@ Recorded on 2026-12-27, before the adapter and tenant changes:
 | `pnpm test:e2e` | Blocked: 79 tests failed while the test app tried to listen (`listen EPERM`); PostgreSQL was unavailable for that run, so endpoint behavior was not established |
 | Production startup and `/health` with local PostgreSQL and Redis | Passed; Nest started and health returned HTTP 200 with both dependencies up |
 | Runtime performance | Not measured |
+
+## Decision: guard queued side effects with a durable claim
+
+### Context
+
+A BullMQ worker can run the same job twice. A retry repeats the job id, and a scheduler run that fails after its database read can enqueue a second job for the same business event. Emails and report uploads are the side effects that a repeat is visible in. The export queue already had a guard (`uploadAndNotifyOnce`), but it wrote the Redis key after the upload and after the email, and it read with `get` before writing with `setex`, so a failed email re-uploaded and re-sent, and two workers could both read null.
+
+### Decision
+
+Every queued side effect is claimed in the database before the effect runs. `SideEffectClaim` holds one row per side effect, keyed by the effect's identity, with the claim's outcome in `result`. The insert is the atomic step: the primary key means a second claim of the same key raises a unique violation, which the service reports as "already done".
+
+Two key layers, because a retry and a re-run are different duplicates:
+
+| Layer | Key | Closes |
+| --- | --- | --- |
+| Processor, every job type | `email:<jobId>`, `report:<jobId>` | The same job retried after its effect ran |
+| Enqueue site, scheduler-driven work | `due-reminder:<taskId>:<dueDate>`, `subscription-expiry-warning:<orgId>:<period>`, `report:<orgId>:<period>` | A new job enqueued for an event that already happened |
+
+The business key travels in the job payload, so a scheduler re-run builds the same key without any lookup. `period` is the run's business period (`weekly-2026-12-28`, `monthly-2026-12-01`), and `expiresAt` is the billing period for a subscription warning.
+
+The scheduled-report guard takes the claim before the upload, so a failed email no longer re-uploads or re-sends.
+
+### Failure classification
+
+`classifyJobFailure` in `src/queue/utils/failure-classification.ts` maps a thrown error to a retry decision and a claim decision.
+
+| Failure | Retry | Claim |
+| --- | --- | --- |
+| SMTP 5xx, `EAUTH`, `EENVELOPE`, `EMESSAGE` | permanent, fails on attempt 1 | released |
+| SMTP 4xx deferral | retried | released |
+| Provider HTTP 4xx (Cloudinary 4xx, carried as `providerStatus`) | permanent, fails on attempt 1 | released |
+| Provider HTTP 5xx | retried | kept |
+| Timeout, socket closed, `ECONNRESET`, `EPIPE` | retried | kept |
+| `ECONNREFUSED`, `ENOTFOUND`, `EAI_AGAIN`, host/network unreachable | retried | released |
+| Unsupported job type | permanent, fails on attempt 1 | released |
+| Anything unrecognised | retried | kept |
+
+Permanent failures throw BullMQ's `UnrecoverableError`, which stops the job without spending the remaining attempts. A claim is released when the effect cannot have landed, so a retry performs it, and kept when it may have landed, so a retry does not repeat it. The conservative default for an unrecognised error is "may have landed": at most once, never twice.
+
+### Consequences
+
+- A duplicate that skips the effect returns the recorded result from the claim (`result`), so a polled export still has its download URL. When a concurrent duplicate skips before the winner records its result, the skipped job returns an empty `downloadUrl`.
+- The claim table grows by one row per side effect; nothing prunes it yet.
+- Realtime eviction is not covered: its intent still needs to commit with the membership delete, which is the outbox half of the issue.

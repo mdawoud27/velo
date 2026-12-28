@@ -4,12 +4,15 @@ import { MailService } from '../../mail/mail.service';
 import { EMAIL_QUEUE, EmailJobType } from '../constants/constants';
 import { EmailJob } from '../types';
 import { DueReminderPayload } from '../interfaces';
+import { SideEffectClaimService } from '../services/side-effect-claim.service';
+import { permanentJobError } from '../utils/failure-classification';
 
 @Processor(EMAIL_QUEUE, { concurrency: 5 })
 export class EmailProcessor extends WorkerHost {
   constructor(
     private readonly mail: MailService,
     private readonly logger: LoggerService,
+    private readonly claims: SideEffectClaimService,
   ) {
     super();
   }
@@ -19,76 +22,97 @@ export class EmailProcessor extends WorkerHost {
 
     this.logger.log(`Processing job ${jobName} (id: ${job.id})`, 'EmailProcessor');
 
+    const jobKey = `email:${job.id}`;
+
     switch (job.name) {
       case EmailJobType.WELCOME:
-        await this.mail.sendWelcomeEmail(job.data.to, job.data.name);
+        await this.sendOnce(jobKey, () => this.mail.sendWelcomeEmail(job.data.to, job.data.name));
         break;
 
       case EmailJobType.VERIFY_EMAIL:
-        await this.mail.sendVerifyEmail(job.data.to, job.data.name, job.data.verificationUrl);
+        await this.sendOnce(jobKey, () =>
+          this.mail.sendVerifyEmail(job.data.to, job.data.name, job.data.verificationUrl),
+        );
         break;
 
       case EmailJobType.PASSWORD_RESET:
-        await this.mail.sendPasswordResetEmail(job.data.to, job.data.name, job.data.resetUrl);
+        await this.sendOnce(jobKey, () =>
+          this.mail.sendPasswordResetEmail(job.data.to, job.data.name, job.data.resetUrl),
+        );
         break;
 
       case EmailJobType.INVITATION:
-        await this.mail.sendInvitationEmail(
-          job.data.to,
-          job.data.orgName,
-          job.data.role,
-          job.data.inviterName,
-          job.data.invitationUrl,
-          job.data.declineInvitationUrl,
+        await this.sendOnce(jobKey, () =>
+          this.mail.sendInvitationEmail(
+            job.data.to,
+            job.data.orgName,
+            job.data.role,
+            job.data.inviterName,
+            job.data.invitationUrl,
+            job.data.declineInvitationUrl,
+          ),
         );
         break;
 
       case EmailJobType.TASK_ASSIGNED:
-        await this.mail.sendTaskAssignedEmail(
-          job.data.to,
-          job.data.name,
-          job.data.taskTitle,
-          job.data.taskUrl,
+        await this.sendOnce(jobKey, () =>
+          this.mail.sendTaskAssignedEmail(
+            job.data.to,
+            job.data.name,
+            job.data.taskTitle,
+            job.data.taskUrl,
+          ),
         );
         break;
 
       case EmailJobType.MENTION:
-        await this.mail.sendMentionEmail(
-          job.data.to,
-          job.data.name,
-          job.data.mentionedBy,
-          job.data.taskTitle,
-          job.data.commentBody,
-          job.data.taskUrl,
+        await this.sendOnce(jobKey, () =>
+          this.mail.sendMentionEmail(
+            job.data.to,
+            job.data.name,
+            job.data.mentionedBy,
+            job.data.taskTitle,
+            job.data.commentBody,
+            job.data.taskUrl,
+          ),
         );
         break;
 
       case EmailJobType.COMMENT:
-        await this.mail.sendCommentEmail(
-          job.data.to,
-          job.data.name,
-          job.data.commenterName,
-          job.data.taskTitle,
-          job.data.commentBody,
-          job.data.taskUrl,
+        await this.sendOnce(jobKey, () =>
+          this.mail.sendCommentEmail(
+            job.data.to,
+            job.data.name,
+            job.data.commenterName,
+            job.data.taskTitle,
+            job.data.commentBody,
+            job.data.taskUrl,
+          ),
         );
         break;
 
       case EmailJobType.DUE_REMINDER:
-        await this.handleDueReminder(job.data);
+        await this.sendOnce(jobKey, () => this.handleDueReminder(job.data), [
+          dueReminderKey(job.data),
+        ]);
         break;
 
       case EmailJobType.SUBSCRIPTION_EXPIRY_WARNING:
-        await this.mail.sendSubscriptionExpiryWarningEmail(
-          job.data.email,
-          job.data.orgName,
-          job.data.expiresAt,
+        await this.sendOnce(
+          jobKey,
+          () =>
+            this.mail.sendSubscriptionExpiryWarningEmail(
+              job.data.email,
+              job.data.orgName,
+              job.data.expiresAt,
+            ),
+          [subscriptionExpiryKey(job.data.orgId, job.data.expiresAt)],
         );
         break;
 
       default:
         this.logger.error(`Unknown job type: ${jobName}`, undefined, 'EmailProcessor');
-        throw new Error(`Unsupported email job type: ${jobName}`);
+        throw permanentJobError(`Unsupported email job type: ${jobName}`);
     }
   }
 
@@ -109,6 +133,31 @@ export class EmailProcessor extends WorkerHost {
     );
   }
 
+  /**
+   * Sends once per key. The job key closes the retry duplicate for every job type;
+   * the business key closes a re-run that enqueued a new job for the same event.
+   */
+  private async sendOnce(
+    jobKey: string,
+    send: () => Promise<void>,
+    businessKeys: string[] = [],
+  ): Promise<void> {
+    const keys = [jobKey, ...businessKeys];
+
+    for (const key of keys) {
+      if (!(await this.claims.claim(key))) {
+        this.logger.log(`Skipping ${jobKey}: side effect ${key} already claimed`, 'EmailProcessor');
+        return;
+      }
+    }
+
+    try {
+      await send();
+    } catch (err: unknown) {
+      return await this.claims.fail(keys, err);
+    }
+  }
+
   private async handleDueReminder(data: DueReminderPayload): Promise<void> {
     await this.mail.sendDueReminderEmail(
       data.to,
@@ -118,4 +167,15 @@ export class EmailProcessor extends WorkerHost {
       data.taskUrl,
     );
   }
+}
+
+/** `due-reminder:<taskId>:<dueDate>` — one reminder per task per due date. */
+export function dueReminderKey(data: Pick<DueReminderPayload, 'taskId' | 'dueDateKey'>): string {
+  return `due-reminder:${data.taskId}:${data.dueDateKey}`;
+}
+
+/** `subscription-expiry-warning:<orgId>:<period>` — one warning per org per billing period. */
+export function subscriptionExpiryKey(orgId: string, expiresAt: Date | string): string {
+  const period = new Date(expiresAt).toISOString();
+  return `subscription-expiry-warning:${orgId}:${period}`;
 }

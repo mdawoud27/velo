@@ -1,5 +1,7 @@
+import { UnrecoverableError } from 'bullmq';
 import { ExportProcessor } from './export.processor';
 import { ExportJobType } from '../constants/constants';
+import { SideEffectClaimService } from '../services/side-effect-claim.service';
 
 // We mock the heavy utils so the processor tests stay unit-level
 jest.mock('../utils', () => ({
@@ -62,10 +64,31 @@ function makeLogger() {
   return { log: jest.fn(), debug: jest.fn(), warn: jest.fn(), error: jest.fn() } as any;
 }
 
-function makeRedis() {
+/** In-memory stand-in for the SideEffectClaim table. */
+function makePrismaClaims() {
+  const rows = new Map<string, string | null>();
   return {
-    get: jest.fn().mockResolvedValue(null),
-    setex: jest.fn().mockResolvedValue('OK'),
+    rows,
+    sideEffectClaim: {
+      create: async ({ data }: { data: { key: string } }) => {
+        if (rows.has(data.key)) {
+          throw Object.assign(new Error('Unique constraint failed'), { code: 'P2002' });
+        }
+        rows.set(data.key, null);
+        return { key: data.key };
+      },
+      update: async ({ where, data }: { where: { key: string }; data: { result: string } }) => {
+        rows.set(where.key, data.result);
+        return { key: where.key };
+      },
+      findUnique: async ({ where }: { where: { key: string } }) =>
+        rows.has(where.key) ? { key: where.key, result: rows.get(where.key) } : null,
+      deleteMany: async ({ where }: { where: { key: { in: string[] } } }) => {
+        let count = 0;
+        for (const key of where.key.in) if (rows.delete(key)) count += 1;
+        return { count };
+      },
+    },
   } as any;
 }
 
@@ -83,14 +106,16 @@ describe('ExportProcessor', () => {
   let prisma: ReturnType<typeof makePrisma>;
   let cloudinary: ReturnType<typeof makeCloudinary>;
   let mailer: ReturnType<typeof makeMailer>;
-  let redis: ReturnType<typeof makeRedis>;
+  let claimsPrisma: ReturnType<typeof makePrismaClaims>;
+  let claims: SideEffectClaimService;
 
   beforeEach(() => {
     prisma = makePrisma();
     cloudinary = makeCloudinary();
     mailer = makeMailer();
-    redis = makeRedis();
-    processor = new ExportProcessor(prisma, cloudinary, mailer, makeLogger(), redis);
+    claimsPrisma = makePrismaClaims();
+    claims = new SideEffectClaimService(claimsPrisma, makeLogger());
+    processor = new ExportProcessor(prisma, cloudinary, mailer, makeLogger(), claims);
   });
 
   describe('process - PROJECT_TASKS', () => {
@@ -127,16 +152,20 @@ describe('ExportProcessor', () => {
       expect(result).toHaveProperty('downloadUrl');
     });
 
-    it('skips upload+email when idempotency key exists', async () => {
-      redis.get.mockResolvedValueOnce(
-        JSON.stringify({ downloadUrl: 'https://cached.url', filename: 'cached.xlsx' }),
-      );
+    it('skips upload+email when the claim is already taken and returns the recorded result', async () => {
+      await claims.claim('report:job-1');
+      await claims.succeed('report:job-1', {
+        downloadUrl: 'https://cached.url',
+        filename: 'cached.xlsx',
+        rowCount: 3,
+      });
 
       const job = makeJob(ExportJobType.WEEKLY_TASKS_REPORT, {
         orgId: 'o-1',
         ownerEmail: 'o@a.com',
         ownerName: 'Owner',
         orgName: 'Acme',
+        period: 'weekly-2026-12-28',
       });
 
       const result = await processor.process(job);
@@ -144,6 +173,49 @@ describe('ExportProcessor', () => {
       expect(cloudinary.uploadBuffer).not.toHaveBeenCalled();
       expect(mailer.sendReportEmail).not.toHaveBeenCalled();
       expect(result.downloadUrl).toBe('https://cached.url');
+    });
+
+    it('does not re-upload or re-send when the email failed after the upload', async () => {
+      mailer.sendReportEmail.mockRejectedValueOnce(
+        Object.assign(new Error('socket closed'), { code: 'ETIMEDOUT' }),
+      );
+
+      const data = {
+        orgId: 'o-1',
+        ownerEmail: 'o@a.com',
+        ownerName: 'Owner',
+        orgName: 'Acme',
+        period: 'weekly-2026-12-28',
+      };
+
+      await expect(
+        processor.process(makeJob(ExportJobType.WEEKLY_TASKS_REPORT, data)),
+      ).rejects.toThrow('socket closed');
+      await processor.process(makeJob(ExportJobType.WEEKLY_TASKS_REPORT, data));
+
+      expect(cloudinary.uploadBuffer).toHaveBeenCalledTimes(1);
+      expect(mailer.sendReportEmail).toHaveBeenCalledTimes(1);
+    });
+
+    it('fails a permanent upload rejection on the first attempt', async () => {
+      cloudinary.uploadBuffer.mockRejectedValueOnce(
+        Object.assign(new Error('Cloudinary rejected the file'), { providerStatus: 400 }),
+      );
+
+      await expect(
+        processor.process(
+          makeJob(ExportJobType.WEEKLY_TASKS_REPORT, {
+            orgId: 'o-1',
+            ownerEmail: 'o@a.com',
+            ownerName: 'Owner',
+            orgName: 'Acme',
+            period: 'weekly-2026-12-28',
+          }),
+        ),
+      ).rejects.toBeInstanceOf(UnrecoverableError);
+
+      expect(mailer.sendReportEmail).not.toHaveBeenCalled();
+      expect(claimsPrisma.rows.size).toBe(0);
     });
   });
 
@@ -190,6 +262,7 @@ describe('ExportProcessor', () => {
     it('throws for unknown job type', async () => {
       const job = makeJob('UNKNOWN', {});
       await expect(processor.process(job)).rejects.toThrow(/Unknown export job type/);
+      await expect(processor.process(job)).rejects.toBeInstanceOf(UnrecoverableError);
     });
   });
 });

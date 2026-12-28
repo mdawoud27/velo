@@ -9,6 +9,8 @@ export interface WeeklyTasksReportJobData {
   ownerEmail: string;
   ownerName: string;
   orgName: string;
+  /** Business identifier for the side-effect claim (`report:<orgId>:<period>`). */
+  period?: string;
 }
 
 export interface BiweeklyProjectsReportJobData {
@@ -16,6 +18,8 @@ export interface BiweeklyProjectsReportJobData {
   ownerEmail: string;
   ownerName: string;
   orgName: string;
+  /** Business identifier for the side-effect claim (`report:<orgId>:<period>`). */
+  period?: string;
 }
 
 export interface MonthlyOrgReportJobData {
@@ -23,6 +27,8 @@ export interface MonthlyOrgReportJobData {
   ownerEmail: string;
   ownerName: string;
   orgName: string;
+  /** Business identifier for the side-effect claim (`report:<orgId>:<period>`). */
+  period?: string;
 }
 
 export interface ExportJobResult {

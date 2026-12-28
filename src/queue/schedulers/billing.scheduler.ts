@@ -62,6 +62,8 @@ export class BillingScheduler {
           email: owner.email,
           orgName: org.name,
           expiresAt: org.stripeCurrentPeriodEnd!,
+          // Business key: one warning per org per billing period.
+          orgId: org.id,
         });
 
         warned++;

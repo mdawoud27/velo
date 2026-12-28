@@ -342,3 +342,17 @@ enum Priority {
   HIGH
   URGENT
 }
+
+/// Durable record that a queued side effect (an email send, a report upload) has
+/// been claimed, so a retried or duplicated job does not perform it twice.
+/// A row present means the effect is done or in flight. The key is the dedupe
+/// identity: the job id for a retry of the same job, and a business identifier for
+/// a re-run that creates a new job. `result` keeps the outcome a skipped duplicate
+/// must still return (the export download URL), and is written after the effect.
+model SideEffectClaim {
+  key       String   @id
+  result    String?
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+}

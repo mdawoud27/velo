@@ -25,6 +25,7 @@ export class ScheduledExportScheduler {
 
     try {
       const orgs = await this.getActiveOrgsWithOwners();
+      const period = this.periodKey('weekly');
 
       let queued = 0;
       for (const org of orgs) {
@@ -33,6 +34,7 @@ export class ScheduledExportScheduler {
           ownerEmail: org.owner.email,
           ownerName: org.owner.name,
           orgName: org.name,
+          period,
         });
         queued++;
       }
@@ -57,6 +59,7 @@ export class ScheduledExportScheduler {
 
     try {
       const orgs = await this.getActiveOrgsWithOwners();
+      const period = this.periodKey('biweekly');
 
       let queued = 0;
       for (const org of orgs) {
@@ -65,6 +68,7 @@ export class ScheduledExportScheduler {
           ownerEmail: org.owner.email,
           ownerName: org.owner.name,
           orgName: org.name,
+          period,
         });
         queued++;
       }
@@ -90,6 +94,7 @@ export class ScheduledExportScheduler {
     try {
       // Monthly report: only PRO and BUSINESS orgs - free orgs don't get analytics
       const orgs = await this.getActiveOrgsWithOwners(true);
+      const period = this.periodKey('monthly');
 
       let queued = 0;
       for (const org of orgs) {
@@ -98,6 +103,7 @@ export class ScheduledExportScheduler {
           ownerEmail: org.owner.email,
           ownerName: org.owner.name,
           orgName: org.name,
+          period,
         });
         queued++;
       }
@@ -110,6 +116,14 @@ export class ScheduledExportScheduler {
         ScheduledExportScheduler.name,
       );
     }
+  }
+
+  /**
+   * Business period for a report run: `weekly-2026-12-28`. A scheduler run and its
+   * re-run on the same day share the period, so the side-effect claim dedupes them.
+   */
+  private periodKey(kind: 'weekly' | 'biweekly' | 'monthly', now = new Date()): string {
+    return `${kind}-${now.toISOString().slice(0, 10)}`;
   }
 
   private async getActiveOrgsWithOwners(paidOnly = false) {
