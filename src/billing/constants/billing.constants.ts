@@ -4,6 +4,6 @@ export const STRIPE_CLIENT = 'STRIPE_CLIENT';
 
 export const BILLING_MANAGE_ROLES: readonly OrgRole[] = [OrgRole.OWNER];
 
-// A webhook transaction holds a connection for the handler round trip (one Stripe
-// retrieve on invoice.paid), so it needs more than Prisma's 5s default.
-export const STRIPE_WEBHOOK_TRANSACTION_TIMEOUT_MS = 20_000;
+// There is no webhook transaction timeout here any more. Every Stripe API call now happens
+// before the transaction opens, so the transaction only does local database work and runs
+// on Prisma's default interactive timeout.

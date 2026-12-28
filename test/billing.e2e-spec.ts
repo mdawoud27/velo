@@ -10,6 +10,7 @@ import { createTestApp } from './support/test-app';
 import { resetDatabase } from './support/db.helper';
 import { createUser } from './support/factories/user.factory';
 import { createOrganization } from './support/factories/organization.factory';
+import { STRIPE_CLIENT } from 'src/billing/constants';
 
 const WEBHOOK_PATH = '/api/v1/billing/webhook';
 const WEBHOOK_SECRET = process.env.STRIPE_WEBHOOK_SECRET ?? 'whsec_test_dummysecretforci';
@@ -71,6 +72,7 @@ describe('Billing webhook (e2e)', () => {
   let redis: RedisService;
   let activity: { log: jest.Mock };
   let billing: BillingService;
+  let stripe: Stripe;
 
   beforeAll(async () => {
     // rawBody mirrors src/main.ts: Stripe signature verification needs the exact bytes.
@@ -79,9 +81,11 @@ describe('Billing webhook (e2e)', () => {
     redis = app.get(RedisService);
     activity = app.get(ActivityService) as unknown as { log: jest.Mock };
     billing = app.get(BillingService);
+    stripe = app.get<Stripe>(STRIPE_CLIENT);
   });
 
   beforeEach(async () => {
+    jest.restoreAllMocks();
     await resetDatabase(prisma, redis);
     activity.log.mockClear();
   });
@@ -242,6 +246,13 @@ describe('Billing webhook (e2e)', () => {
     ).expect(200);
 
     // checkout.session.completed created before the deletion: it must not restore the id.
+    // The handler reads the subscription from Stripe, so stub that read.
+    jest
+      .spyOn(stripe.subscriptions, 'retrieve')
+      .mockResolvedValue(
+        subscription({ id: 'sub_cancelled', orgId: org.id, status: 'canceled' }) as never,
+      );
+
     await post(
       stripeEvent({
         id: 'evt_late_checkout',
@@ -263,6 +274,70 @@ describe('Billing webhook (e2e)', () => {
     expect(stored.stripeLastEventCreated).toEqual(new Date(deletedAt * 1000));
   });
 
+  it('keeps an existing plan when a checkout lands on a subscription that is not active yet', async () => {
+    const user = await createUser(prisma);
+    const started = 1_700_000_000;
+    const org = await createOrganization(prisma, user.id, {
+      plan: Plan.PRO,
+      stripeSubscriptionId: 'sub_current',
+      stripeCurrentPeriodEnd: new Date(1_750_000_000 * 1000),
+      stripeLastEventCreated: new Date(started * 1000),
+    });
+
+    jest
+      .spyOn(stripe.subscriptions, 'retrieve')
+      .mockResolvedValue(
+        subscription({ id: 'sub_renewal', orgId: org.id, status: 'incomplete' }) as never,
+      );
+
+    const checkoutCreated = started + 100;
+    await post(
+      stripeEvent({
+        id: 'evt_checkout_incomplete',
+        type: 'checkout.session.completed',
+        created: checkoutCreated,
+        object: {
+          id: 'cs_test_incomplete',
+          object: 'checkout.session',
+          subscription: 'sub_renewal',
+          metadata: { orgId: org.id },
+        },
+      }),
+    ).expect(200);
+
+    // The subscription id is stored so the activation event can be matched to this org, but
+    // plan and period end stay the ones the PRO subscription left, and the watermark has not
+    // moved: the organization keeps the plan it paid for while the checkout settles.
+    const afterCheckout = await prisma.organization.findUniqueOrThrow({ where: { id: org.id } });
+    expect(afterCheckout.plan).toBe(Plan.PRO);
+    expect(afterCheckout.stripeSubscriptionId).toBe('sub_renewal');
+    expect(afterCheckout.stripeCurrentPeriodEnd).toEqual(new Date(1_750_000_000 * 1000));
+    expect(afterCheckout.stripeLastEventCreated).toEqual(new Date(started * 1000));
+
+    // Activation is authoritative for status: it writes the whole state and moves the
+    // watermark, which is why the partial write above could leave it alone.
+    const activatedCreated = started + 200;
+    await post(
+      stripeEvent({
+        id: 'evt_renewal_active',
+        type: 'customer.subscription.updated',
+        created: activatedCreated,
+        object: subscription({
+          id: 'sub_renewal',
+          orgId: org.id,
+          status: 'active',
+          periodEnd: 1_900_000_000,
+        }),
+      }),
+    ).expect(200);
+
+    const activated = await prisma.organization.findUniqueOrThrow({ where: { id: org.id } });
+    expect(activated.plan).toBe(Plan.PRO);
+    expect(activated.stripeSubscriptionId).toBe('sub_renewal');
+    expect(activated.stripeCurrentPeriodEnd).toEqual(new Date(1_900_000_000 * 1000));
+    expect(activated.stripeLastEventCreated).toEqual(new Date(activatedCreated * 1000));
+  });
+
   it('returns 400 for an invalid signature and writes nothing', async () => {
     const user = await createUser(prisma);
     const org = await createOrganization(prisma, user.id);
@@ -282,5 +357,85 @@ describe('Billing webhook (e2e)', () => {
     expect(stored.plan).toBe(Plan.FREE);
     expect(stored.stripeSubscriptionId).toBeNull();
     expect(stored.stripeLastEventCreated).toBeNull();
+  });
+  it('answers retryably when the organization is missing, then applies it once it exists', async () => {
+    const user = await createUser(prisma);
+    const orgId = 'c0ffee00-0000-4000-8000-000000000001';
+    const created = 1_700_004_000;
+    const payload = stripeEvent({
+      id: 'evt_orphan_subscription',
+      type: 'customer.subscription.updated',
+      created,
+      object: subscription({ id: 'sub_orphan', orgId }),
+    });
+
+    // Nothing to apply yet. A 200 here would make Stripe stop retrying and lose the event.
+    const first = await post(payload);
+    expect(first.status).toBeGreaterThanOrEqual(500);
+    expect(await prisma.stripeEvent.count({ where: { id: 'evt_orphan_subscription' } })).toBe(0);
+
+    await createOrganization(prisma, user.id, { id: orgId });
+
+    await post(payload).expect(200);
+
+    expect(await prisma.stripeEvent.count({ where: { id: 'evt_orphan_subscription' } })).toBe(1);
+    const stored = await prisma.organization.findUniqueOrThrow({ where: { id: orgId } });
+    expect(stored.plan).toBe(Plan.PRO);
+    expect(stored.stripeLastEventCreated).toEqual(new Date(created * 1000));
+  });
+
+  it('keeps the plan a stale subscription.updated carries because invoice.paid wrote it first', async () => {
+    const user = await createUser(prisma);
+    const org = await createOrganization(prisma, user.id);
+
+    const invoiceCreated = 1_700_006_000;
+    const updateCreated = 1_700_005_000;
+
+    // The plan changed in Stripe before the invoice was issued, so the live subscription
+    // invoice.paid reads is already on BUSINESS.
+    jest.spyOn(stripe.subscriptions, 'retrieve').mockResolvedValue(
+      subscription({
+        id: 'sub_paid',
+        orgId: org.id,
+        priceId: BUSINESS_PRICE_ID,
+        periodEnd: 1_900_000_000,
+      }) as never,
+    );
+
+    await post(
+      stripeEvent({
+        id: 'evt_invoice_paid_first',
+        type: 'invoice.paid',
+        created: invoiceCreated,
+        object: {
+          id: 'in_paid',
+          object: 'invoice',
+          parent: { subscription_details: { subscription: 'sub_paid' } },
+        },
+      }),
+    ).expect(200);
+
+    // The subscription.updated that carried the plan change is older, so it is skipped as
+    // stale and claimed. The plan is still stored, because invoice.paid wrote all of it.
+    await post(
+      stripeEvent({
+        id: 'evt_update_after_invoice',
+        type: 'customer.subscription.updated',
+        created: updateCreated,
+        object: subscription({
+          id: 'sub_paid',
+          orgId: org.id,
+          priceId: BUSINESS_PRICE_ID,
+          periodEnd: 1_800_000_000,
+        }),
+      }),
+    ).expect(200);
+
+    const stored = await prisma.organization.findUniqueOrThrow({ where: { id: org.id } });
+    expect(stored.plan).toBe(Plan.BUSINESS);
+    expect(stored.stripeSubscriptionId).toBe('sub_paid');
+    expect(stored.stripeCurrentPeriodEnd).toEqual(new Date(1_900_000_000 * 1000));
+    expect(stored.stripeLastEventCreated).toEqual(new Date(invoiceCreated * 1000));
+    expect(await prisma.stripeEvent.count()).toBe(2);
   });
 });
