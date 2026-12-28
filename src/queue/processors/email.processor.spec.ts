@@ -90,10 +90,36 @@ describe('EmailProcessor', () => {
       });
 
       await expect(processor.process(welcomeJob())).rejects.toThrow('socket closed');
-      // Retry of the same job: the claim is kept, so the send is not repeated.
+      // Retry of the same job: the send is not repeated, and the job does not report
+      // a send whose outcome nobody knows as completed.
+      await expect(processor.process(welcomeJob())).rejects.toThrow(
+        /A previous attempt may have completed side effect email:job-1/,
+      );
+
+      expect(mail.sendWelcomeEmail).toHaveBeenCalledTimes(1);
+      expect(prisma.rows.get('email:job-1')?.state).toBe('UNCERTAIN');
+    });
+
+    it('throws a retryable error instead of completing while another worker holds the lease', async () => {
+      // Another worker took the claim and its lease is still running.
+      await expect(claims.claim('email:job-1')).resolves.toBe('acquired');
+
+      await expect(processor.process(welcomeJob())).rejects.toThrow(
+        /is still owned by another worker/,
+      );
+
+      expect(mail.sendWelcomeEmail).not.toHaveBeenCalled();
+      // The other worker's row is untouched, so it still completes its own send.
+      expect(prisma.rows.get('email:job-1')?.state).toBe('PENDING');
+    });
+
+    it('takes over an expired lease and sends', async () => {
+      await claims.claim('email:job-1', { now: new Date(Date.now() - 10 * 60 * 1000) });
+
       await processor.process(welcomeJob());
 
       expect(mail.sendWelcomeEmail).toHaveBeenCalledTimes(1);
+      expect(prisma.rows.get('email:job-1')?.state).toBe('DONE');
     });
 
     it('releases the claim on a connection failure so the retry still sends', async () => {

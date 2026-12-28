@@ -343,13 +343,16 @@ enum Priority {
   URGENT
 }
 
-/// Whether a claim is in flight, finished, or was given back.
-/// `PENDING` holds a lease (`lockedUntil`); `DONE` is terminal and is never taken
-/// over; `RELEASED` is claimable again by the next attempt.
+/// Whether a claim is in flight, finished, gave its work back, or left its outcome
+/// unknown. `PENDING` holds a lease (`lockedUntil`); `DONE` is terminal and is never
+/// taken over; `RELEASED` is claimable again by the next attempt; `UNCERTAIN` means
+/// an attempt may have performed the effect without recording an outcome, so it is
+/// never taken over and never reported as completed.
 enum SideEffectClaimState {
   PENDING
   DONE
   RELEASED
+  UNCERTAIN
 }
 
 /// Durable record that a queued side effect (an email send, a report upload) has
@@ -358,6 +361,8 @@ enum SideEffectClaimState {
 /// business identifier for a re-run that creates a new job. A claim is taken with
 /// a lease before the effect runs, so a worker that dies mid-effect does not block
 /// the key forever; an expired lease, or a released claim, can be taken over.
+/// `ownerToken` identifies the worker that holds the claim, so a worker resuming
+/// after a takeover cannot complete or release another worker's row.
 /// `result` keeps the outcome a skipped duplicate must still return (the export
 /// download URL), and is written only together with `state = DONE`.
 model SideEffectClaim {
@@ -365,6 +370,8 @@ model SideEffectClaim {
   state       SideEffectClaimState @default(PENDING)
   /// When the current owner's lease ends; null once the claim is done or released.
   lockedUntil DateTime?
+  /// Ownership token of the worker that took the current lease.
+  ownerToken  String?
   result      String?
   createdAt   DateTime            @default(now())
 

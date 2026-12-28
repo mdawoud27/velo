@@ -6,6 +6,7 @@ import { EmailJob } from '../types';
 import { DueReminderPayload } from '../interfaces';
 import { SideEffectClaimService } from '../services/side-effect-claim.service';
 import { permanentJobError } from '../utils/failure-classification';
+import { claimHeldError, claimUncertainError } from '../utils/claim-errors';
 
 @Processor(EMAIL_QUEUE, { concurrency: 5 })
 export class EmailProcessor extends WorkerHost {
@@ -141,6 +142,10 @@ export class EmailProcessor extends WorkerHost {
    * queued before this deploy carry no `taskId`/`dueDateKey` or `orgId`, and a key
    * built from undefined parts would collide across unrelated reminders and silently
    * skip them. Those payloads keep the job-id claim alone, so they still deliver.
+   *
+   * The job never completes without its send: a claim still owned by another worker's
+   * lease throws a retryable error, and one whose outcome an earlier attempt never
+   * recorded fails loudly instead of reporting a send that may not have happened.
    */
   private async sendOnce(
     jobKey: string,
@@ -149,22 +154,26 @@ export class EmailProcessor extends WorkerHost {
   ): Promise<void> {
     const keys = [jobKey, ...businessKeys.filter((key): key is string => Boolean(key))];
 
-    const { acquired, duplicate } = await this.claims.acquire(keys);
-    if (duplicate) {
+    const acquisition = await this.claims.acquire(keys);
+
+    if (acquisition.outcome === 'done') {
       this.logger.log(
-        `Skipping ${jobKey}: side effect ${keys.join(', ')} already claimed`,
+        `Skipping ${jobKey}: side effect ${keys.join(', ')} already performed`,
         'EmailProcessor',
       );
       return;
     }
 
+    if (acquisition.outcome === 'held') throw claimHeldError(keys, acquisition.heldUntil);
+    if (acquisition.outcome === 'uncertain') throw claimUncertainError(keys);
+
     try {
       await send();
     } catch (err: unknown) {
-      return await this.claims.fail(acquired, err);
+      return await this.claims.fail(acquisition.acquired, acquisition.token, err);
     }
 
-    await this.claims.complete(acquired);
+    await this.claims.complete(acquisition.acquired, acquisition.token);
   }
 
   private async handleDueReminder(data: DueReminderPayload): Promise<void> {

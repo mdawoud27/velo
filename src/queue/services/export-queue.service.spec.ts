@@ -1,7 +1,9 @@
 import { ExportQueueService } from './export-queue.service';
+import { SideEffectClaimService } from './side-effect-claim.service';
 import { ExportJobType, EXPORT_JOB_OPTIONS } from '../constants/constants';
 import { ForbiddenException } from '@nestjs/common';
 import { ResourceNotFoundException } from 'src/common/exceptions';
+import { makeClaimLogger, makeClaimPrisma } from '../../../test/support/side-effect-claim.fake';
 
 function makeQueue() {
   return {
@@ -13,10 +15,14 @@ function makeQueue() {
 describe('ExportQueueService', () => {
   let service: ExportQueueService;
   let queue: ReturnType<typeof makeQueue>;
+  let claims: SideEffectClaimService;
+  let claimsPrisma: ReturnType<typeof makeClaimPrisma>;
 
   beforeEach(() => {
     queue = makeQueue();
-    service = new ExportQueueService(queue);
+    claimsPrisma = makeClaimPrisma();
+    claims = new SideEffectClaimService(claimsPrisma, makeClaimLogger());
+    service = new ExportQueueService(queue, claims);
   });
 
   describe('addProjectExportJob', () => {
@@ -143,6 +149,48 @@ describe('ExportQueueService', () => {
 
       expect(result.failedReason).toBe('Upload timeout');
       expect(result.downloadUrl).toBeNull();
+    });
+
+    it('reports an attempt whose effect may have landed as failed, not completed', async () => {
+      // The queue still holds the job as completed, but the claim says the upload may
+      // have landed without a recorded URL.
+      queue.getJob.mockResolvedValueOnce({
+        data: { projectId: 'p-1', requesterId: 'u-1' },
+        getState: jest.fn().mockResolvedValue('completed'),
+        returnvalue: null,
+        progress: 100,
+      });
+      const { acquired, token } = await claims.acquire(['report:job-1']);
+      const error = Object.assign(new Error('socket closed'), { code: 'ETIMEDOUT' });
+      await expect(claims.fail(acquired, token, error)).rejects.toBe(error);
+
+      const result = await service.getJobStatus('job-1', 'p-1', 'u-1');
+
+      expect(result.status).toBe('failed');
+      expect(result.downloadUrl).toBeNull();
+      expect(result.filename).toBeNull();
+      expect(result.rowCount).toBeNull();
+      expect(result.failedReason).toMatch(/may have completed side effect report:job-1/);
+    });
+
+    it('reports a completed job whose claim is done with its recorded result', async () => {
+      queue.getJob.mockResolvedValueOnce({
+        data: { projectId: 'p-1', requesterId: 'u-1' },
+        getState: jest.fn().mockResolvedValue('completed'),
+        returnvalue: { downloadUrl: 'https://dl.url', filename: 'f.xlsx', rowCount: 10 },
+        progress: 100,
+      });
+      const { acquired, token } = await claims.acquire(['report:job-1']);
+      await claims.complete(acquired, token, {
+        downloadUrl: 'https://dl.url',
+        filename: 'f.xlsx',
+        rowCount: 10,
+      });
+
+      const result = await service.getJobStatus('job-1', 'p-1', 'u-1');
+
+      expect(result.status).toBe('completed');
+      expect(result.downloadUrl).toBe('https://dl.url');
     });
   });
 });

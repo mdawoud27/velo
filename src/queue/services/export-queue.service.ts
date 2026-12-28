@@ -1,5 +1,6 @@
 import { InjectQueue } from '@nestjs/bullmq';
 import { ForbiddenException, Injectable } from '@nestjs/common';
+import { SideEffectClaimState } from '@prisma/client';
 import { Job, Queue } from 'bullmq';
 import { randomUUID } from 'crypto';
 
@@ -13,10 +14,15 @@ import {
   ProjectExportJobData,
   WeeklyTasksReportJobData,
 } from '../interfaces';
+import { SideEffectClaimService } from './side-effect-claim.service';
+import { claimUncertainMessage, exportClaimKey } from '../utils/claim-errors';
 
 @Injectable()
 export class ExportQueueService {
-  constructor(@InjectQueue(EXPORT_QUEUE) private readonly queue: Queue) {}
+  constructor(
+    @InjectQueue(EXPORT_QUEUE) private readonly queue: Queue,
+    private readonly claims: SideEffectClaimService,
+  ) {}
 
   /**
    * On-demand project export.
@@ -75,11 +81,29 @@ export class ExportQueueService {
 
     const state = await job.getState();
     const result = job.returnvalue as ExportJobResult | null;
+    const progress = typeof job.progress === 'number' ? job.progress : 0;
+
+    // An attempt that failed after the upload may or may not have published the file.
+    // Its claim says so, and that outranks the queue state: the job is not completed,
+    // and a retry will not produce the file without someone checking first.
+    const claimKey = exportClaimKey(jobId);
+    const claim = await this.claims.lookup(claimKey);
+    if (claim?.state === SideEffectClaimState.UNCERTAIN) {
+      return {
+        jobId,
+        status: 'failed',
+        progress,
+        downloadUrl: null,
+        filename: null,
+        rowCount: null,
+        failedReason: claimUncertainMessage([claimKey]),
+      };
+    }
 
     return {
       jobId,
       status: state as JobStatusResponse['status'],
-      progress: typeof job.progress === 'number' ? job.progress : 0,
+      progress,
       downloadUrl: state === 'completed' ? (result?.downloadUrl ?? null) : null,
       filename: state === 'completed' ? (result?.filename ?? null) : null,
       rowCount: state === 'completed' ? (result?.rowCount ?? null) : null,

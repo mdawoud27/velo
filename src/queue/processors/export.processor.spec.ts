@@ -150,8 +150,8 @@ describe('ExportProcessor', () => {
     });
 
     it('skips upload+email when the claim is already taken and returns the recorded result', async () => {
-      const { acquired } = await claims.acquire(['report:job-1']);
-      await claims.complete(acquired, {
+      const { acquired, token } = await claims.acquire(['report:job-1']);
+      await claims.complete(acquired, token, {
         downloadUrl: 'https://cached.url',
         filename: 'cached.xlsx',
         rowCount: 3,
@@ -174,10 +174,77 @@ describe('ExportProcessor', () => {
       await expect(
         processor.process(makeJob(ExportJobType.WEEKLY_TASKS_REPORT, weeklyData)),
       ).rejects.toThrow('socket closed');
-      await processor.process(makeJob(ExportJobType.WEEKLY_TASKS_REPORT, weeklyData));
+
+      // The retry neither repeats the upload nor reports the export as completed: the
+      // upload may or may not have landed, so the job fails until someone checks.
+      await expect(
+        processor.process(makeJob(ExportJobType.WEEKLY_TASKS_REPORT, weeklyData)),
+      ).rejects.toThrow(/A previous attempt may have completed side effect report:job-1/);
 
       expect(cloudinary.uploadBuffer).toHaveBeenCalledTimes(1);
       expect(mailer.sendReportEmail).toHaveBeenCalledTimes(1);
+      expect(claimsPrisma.rows.get('report:job-1')?.state).toBe('UNCERTAIN');
+    });
+
+    it('throws a retryable error instead of completing while another worker holds the lease', async () => {
+      // A concurrent worker owns the business key for this org and period.
+      await expect(claims.claim('report:o-1:weekly-2026-12-28')).resolves.toBe('acquired');
+
+      await expect(
+        processor.process(makeJob(ExportJobType.WEEKLY_TASKS_REPORT, weeklyData)),
+      ).rejects.toThrow(/is still owned by another worker/);
+
+      expect(cloudinary.uploadBuffer).not.toHaveBeenCalled();
+      expect(mailer.sendReportEmail).not.toHaveBeenCalled();
+      // This job's own claim is given back, so a later attempt is not blocked by it.
+      expect(claimsPrisma.rows.get('report:job-1')?.state).toBe('RELEASED');
+      expect(claimsPrisma.rows.get('report:o-1:weekly-2026-12-28')?.state).toBe('PENDING');
+    });
+
+    it('takes over an expired lease and runs the effect', async () => {
+      await claims.claim('report:job-1', { now: new Date(Date.now() - 10 * 60 * 1000) });
+
+      const result = await processor.process(
+        makeJob(ExportJobType.WEEKLY_TASKS_REPORT, weeklyData),
+      );
+
+      expect(result.downloadUrl).toBe('https://cdn.example.com/file.xlsx');
+      expect(cloudinary.uploadBuffer).toHaveBeenCalledTimes(1);
+      expect(claimsPrisma.rows.get('report:job-1')?.state).toBe('DONE');
+    });
+
+    it('fails a done claim that has no recorded result instead of returning an empty URL', async () => {
+      // A claim left done without a result, as an earlier version of this code did
+      // for an attempt that may have uploaded without recording the URL.
+      const { acquired, token } = await claims.acquire(['report:job-1']);
+      await claims.complete(acquired, token);
+
+      await expect(
+        processor.process(makeJob(ExportJobType.WEEKLY_TASKS_REPORT, weeklyData)),
+      ).rejects.toThrow(/may have completed side effect report:job-1/);
+
+      expect(cloudinary.uploadBuffer).not.toHaveBeenCalled();
+    });
+
+    it('does not report success when another worker takes the claim over during the upload', async () => {
+      cloudinary.uploadBuffer.mockImplementationOnce(async () => {
+        // The lease runs out while this attempt is uploading, and a second worker
+        // takes the claim over.
+        await claims.acquire(['report:job-1', 'report:o-1:weekly-2026-12-28'], {
+          now: new Date(Date.now() + 10 * 60 * 1000),
+        });
+        return { secureUrl: 'https://cdn.example.com/file.xlsx' };
+      });
+
+      await expect(
+        processor.process(makeJob(ExportJobType.WEEKLY_TASKS_REPORT, weeklyData)),
+      ).rejects.toThrow(/Lost the lease on side effect report:job-1/);
+
+      // The new owner's row is untouched: no result was written over it.
+      expect(claimsPrisma.rows.get('report:job-1')).toMatchObject({
+        state: 'PENDING',
+        result: null,
+      });
     });
 
     it('releases the claim when the preparation fails before the upload', async () => {

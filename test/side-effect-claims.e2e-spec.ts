@@ -2,7 +2,11 @@ import { INestApplication } from '@nestjs/common';
 import { createTestApp } from './support/test-app';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { resetDatabase } from './support/db.helper';
-import { SideEffectClaimService } from 'src/queue/services/side-effect-claim.service';
+import {
+  DEFAULT_CLAIM_LEASE_MS,
+  SideEffectClaimService,
+} from 'src/queue/services/side-effect-claim.service';
+import { ExportQueueService } from 'src/queue/services/export-queue.service';
 import { ExportProcessor } from 'src/queue/processors/export.processor';
 import { EmailProcessor } from 'src/queue/processors/email.processor';
 import { ExportJobType, EmailJobType } from 'src/queue/constants/constants';
@@ -14,6 +18,8 @@ import { createTask } from './support/factories/task.factory';
 
 const logger = () =>
   ({ log: jest.fn(), debug: jest.fn(), warn: jest.fn(), error: jest.fn() }) as any;
+
+const BID_KEY = 'report:org-1:weekly-2026-12-28';
 
 describe('Queued side effects (e2e)', () => {
   let app: INestApplication;
@@ -66,7 +72,11 @@ describe('Queued side effects (e2e)', () => {
     const processor = makeExportProcessor(cloudinary, mailer);
 
     await expect(processor.process(reportJob('job-1') as any)).rejects.toThrow('socket closed');
-    await processor.process(reportJob('job-1') as any);
+    // The upload may have landed, so the retry neither repeats it nor reports the
+    // export as completed.
+    await expect(processor.process(reportJob('job-1') as any)).rejects.toThrow(
+      /A previous attempt may have completed side effect report:job-1/,
+    );
 
     expect(cloudinary.uploadBuffer).toHaveBeenCalledTimes(1);
     expect(mailer.sendReportEmail).toHaveBeenCalledTimes(1);
@@ -80,20 +90,26 @@ describe('Queued side effects (e2e)', () => {
 
     const processor = makeExportProcessor(cloudinary, mailer);
 
-    // Two jobs from two scheduler runs for the same org and period.
-    const results = await Promise.all([
+    // Two jobs from two scheduler runs for the same org and period. The loser must not
+    // complete as if it had produced the report.
+    const results = await Promise.allSettled([
       processor.process(reportJob('job-a') as any),
       processor.process(reportJob('job-b') as any),
     ]);
 
     expect(cloudinary.uploadBuffer).toHaveBeenCalledTimes(1);
     expect(mailer.sendReportEmail).toHaveBeenCalledTimes(1);
-    // Whether the duplicate reads the claim before or after the winner stores its
-    // result is a race, so one or two URLs are both valid; the effect count above is
-    // what must hold.
-    const published = results.filter((r) => r.downloadUrl).length;
-    expect(published).toBeGreaterThanOrEqual(1);
-    expect(published).toBeLessThanOrEqual(2);
+
+    const fulfilled = results.filter((r) => r.status === 'fulfilled');
+    const rejected = results.filter((r) => r.status === 'rejected');
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect((rejected[0] as PromiseRejectedResult).reason.message).toMatch(
+      /still owned by another worker/,
+    );
+    expect((fulfilled[0] as PromiseFulfilledResult<any>).value.downloadUrl).toBe(
+      'https://cdn.example.com/r.xlsx',
+    );
   });
 
   it('sends the same email job once when the send succeeded and the processor then threw', async () => {
@@ -111,10 +127,13 @@ describe('Queued side effects (e2e)', () => {
     });
 
     await expect(processor.process(job() as any)).rejects.toThrow('response lost');
-    await processor.process(job() as any);
+    await expect(processor.process(job() as any)).rejects.toThrow(
+      /A previous attempt may have completed side effect email:email-1/,
+    );
 
     expect(mail.sendWelcomeEmail).toHaveBeenCalledTimes(1);
-    await expect(claims.claim('email:email-1')).resolves.toBe(false);
+    const row = await prisma.sideEffectClaim.findUnique({ where: { key: 'email:email-1' } });
+    expect(row?.state).toBe('UNCERTAIN');
   });
 
   it('keeps the email claim out of the way when the send never reached the server', async () => {
@@ -145,36 +164,36 @@ describe('Queued side effects (e2e)', () => {
       const start = new Date('2026-12-28T10:00:00.000Z');
 
       await expect(claims.claim('email:lease-1', { now: start, leaseMs: 1000 })).resolves.toBe(
-        true,
+        'acquired',
       );
       await expect(
         claims.claim('email:lease-1', {
           now: new Date(start.getTime() + 1001),
           leaseMs: 1000,
         }),
-      ).resolves.toBe(true);
+      ).resolves.toBe('acquired');
     });
 
     it('lets another worker claim a released key', async () => {
-      const { acquired } = await claims.acquire(['email:lease-2']);
-      await claims.release(acquired);
+      const { acquired, token } = await claims.acquire(['email:lease-2']);
+      await expect(claims.release(acquired, token)).resolves.toBe(true);
 
-      await expect(claims.claim('email:lease-2')).resolves.toBe(true);
+      await expect(claims.claim('email:lease-2')).resolves.toBe('acquired');
     });
 
-    it('does not let another worker claim a key whose lease is running', async () => {
+    it('reports a key whose lease is running as held rather than taken', async () => {
       const start = new Date('2026-12-28T10:00:00.000Z');
 
       await expect(claims.claim('email:lease-3', { now: start, leaseMs: 60_000 })).resolves.toBe(
-        true,
+        'acquired',
       );
       await expect(
         claims.claim('email:lease-3', { now: new Date(start.getTime() + 59_000), leaseMs: 60_000 }),
-      ).resolves.toBe(false);
+      ).resolves.toBe('held');
     });
   });
 
-  it('releases the claim this invocation took when a business claim blocks it', async () => {
+  it('throws instead of completing while another worker still holds the lease', async () => {
     const cloudinary = {
       uploadBuffer: jest.fn().mockResolvedValue({ secureUrl: 'https://cdn.example.com/r.xlsx' }),
     };
@@ -182,21 +201,122 @@ describe('Queued side effects (e2e)', () => {
     const processor = makeExportProcessor(cloudinary, mailer);
 
     // Another worker already owns the business key for this org and period.
-    await claims.claim('report:org-1:weekly-2026-12-28');
+    await expect(claims.claim(BID_KEY)).resolves.toBe('acquired');
 
-    const result = await processor.process(reportJob('job-blocked') as any);
+    await expect(processor.process(reportJob('job-blocked') as any)).rejects.toThrow(
+      /still owned by another worker/,
+    );
 
     expect(cloudinary.uploadBuffer).not.toHaveBeenCalled();
-    expect(result.downloadUrl).toBe('');
     // The job claim is given back, so a later attempt of this job is not stuck on a
     // claim for an effect that never ran.
     const row = await prisma.sideEffectClaim.findUnique({ where: { key: 'report:job-blocked' } });
     expect(row?.state).toBe('RELEASED');
     // The other worker's claim is untouched.
-    const business = await prisma.sideEffectClaim.findUnique({
-      where: { key: 'report:org-1:weekly-2026-12-28' },
-    });
+    const business = await prisma.sideEffectClaim.findUnique({ where: { key: BID_KEY } });
     expect(business?.state).toBe('PENDING');
+  });
+
+  it('takes over an expired lease and runs the effect', async () => {
+    const cloudinary = {
+      uploadBuffer: jest.fn().mockResolvedValue({ secureUrl: 'https://cdn.example.com/r.xlsx' }),
+    };
+    const mailer = { sendReportEmail: jest.fn().mockResolvedValue(undefined) };
+    const processor = makeExportProcessor(cloudinary, mailer);
+
+    // A worker that died mid-effect left a claim whose lease has run out.
+    await expect(
+      claims.claim('report:job-expired', {
+        now: new Date(Date.now() - DEFAULT_CLAIM_LEASE_MS * 5),
+      }),
+    ).resolves.toBe('acquired');
+
+    const result = await processor.process(reportJob('job-expired') as any);
+
+    expect(result.downloadUrl).toBe('https://cdn.example.com/r.xlsx');
+    expect(cloudinary.uploadBuffer).toHaveBeenCalledTimes(1);
+    const row = await prisma.sideEffectClaim.findUnique({
+      where: { key: 'report:job-expired' },
+    });
+    expect(row?.state).toBe('DONE');
+    expect(row?.result).toContain('https://cdn.example.com/r.xlsx');
+  });
+
+  it('does not re-upload after an uncertain failure, and reports the job as failed', async () => {
+    const cloudinary = {
+      uploadBuffer: jest.fn().mockResolvedValue({ secureUrl: 'https://cdn.example.com/r.xlsx' }),
+    };
+    const mailer = {
+      sendReportEmail: jest
+        .fn()
+        .mockRejectedValueOnce(Object.assign(new Error('socket closed'), { code: 'ETIMEDOUT' })),
+    };
+    const processor = makeExportProcessor(cloudinary, mailer);
+
+    await expect(processor.process(reportJob('job-uncertain') as any)).rejects.toThrow(
+      'socket closed',
+    );
+
+    const uncertain = await prisma.sideEffectClaim.findUnique({
+      where: { key: 'report:job-uncertain' },
+    });
+    expect(uncertain).toMatchObject({ state: 'UNCERTAIN', lockedUntil: null, result: null });
+
+    // The retry fails instead of repeating the upload or completing with no URL.
+    await expect(processor.process(reportJob('job-uncertain') as any)).rejects.toThrow(
+      /may have completed side effect report:job-uncertain/,
+    );
+    expect(cloudinary.uploadBuffer).toHaveBeenCalledTimes(1);
+
+    // Status polling reports the export as failed, with the reason, not completed.
+    const queue = {
+      getJob: jest.fn().mockResolvedValue({
+        data: { projectId: 'p-1', requesterId: 'u-1' },
+        getState: jest.fn().mockResolvedValue('completed'),
+        returnvalue: null,
+        progress: 100,
+      }),
+    } as any;
+    const status = await new ExportQueueService(queue, claims).getJobStatus(
+      'job-uncertain',
+      'p-1',
+      'u-1',
+    );
+
+    expect(status.status).toBe('failed');
+    expect(status.downloadUrl).toBeNull();
+    expect(status.failedReason).toMatch(/may have completed side effect report:job-uncertain/);
+  });
+
+  it('changes nothing when a stale token completes a claim another worker took over', async () => {
+    const stale = await claims.acquire(['report:stale-1']);
+    const current = await claims.acquire(['report:stale-1'], {
+      now: new Date(Date.now() + DEFAULT_CLAIM_LEASE_MS + 1000),
+    });
+    expect(current.outcome).toBe('acquired');
+
+    await expect(
+      claims.complete(stale.acquired, stale.token, {
+        downloadUrl: 'https://cdn.example.com/stale',
+      }),
+    ).rejects.toThrow(/Lost the lease on side effect report:stale-1/);
+
+    const row = await prisma.sideEffectClaim.findUnique({ where: { key: 'report:stale-1' } });
+    expect(row).toMatchObject({ state: 'PENDING', result: null });
+    expect(row?.ownerToken).toBe((current as { token: string }).token);
+  });
+
+  it('changes nothing when a stale token releases a claim another worker took over', async () => {
+    const stale = await claims.acquire(['report:stale-2']);
+    const current = await claims.acquire(['report:stale-2'], {
+      now: new Date(Date.now() + DEFAULT_CLAIM_LEASE_MS + 1000),
+    });
+
+    await expect(claims.release(stale.acquired, stale.token)).resolves.toBe(false);
+
+    const row = await prisma.sideEffectClaim.findUnique({ where: { key: 'report:stale-2' } });
+    expect(row).toMatchObject({ state: 'PENDING', result: null });
+    expect(row?.ownerToken).toBe((current as { token: string }).token);
   });
 
   it('leaves no claim behind when an acquisition fails partway', async () => {

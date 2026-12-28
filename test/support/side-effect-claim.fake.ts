@@ -3,18 +3,20 @@
  * claim service uses: insert, conditional update-many, find-unique, and an
  * interactive transaction that rolls back on a throw.
  */
-export type ClaimState = 'PENDING' | 'DONE' | 'RELEASED';
+export type ClaimState = 'PENDING' | 'DONE' | 'RELEASED' | 'UNCERTAIN';
 
 export interface ClaimRow {
   key: string;
   state: ClaimState;
   lockedUntil: Date | null;
+  ownerToken: string | null;
   result: string | null;
 }
 
 type Where = {
   key?: string | { in?: string[] };
-  state?: ClaimState | { not?: ClaimState };
+  state?: ClaimState | { not?: ClaimState } | { in?: ClaimState[] };
+  ownerToken?: string;
   OR?: Where[];
   lockedUntil?: null | { lt?: Date };
 };
@@ -39,8 +41,12 @@ function matchesScalars(row: ClaimRow, where: Where): boolean {
       if (row.state !== where.state) return false;
     } else if (where.state.not && row.state === where.state.not) {
       return false;
+    } else if (where.state.in && !where.state.in.includes(row.state)) {
+      return false;
     }
   }
+
+  if (where.ownerToken !== undefined && row.ownerToken !== where.ownerToken) return false;
 
   if (where.lockedUntil !== undefined) {
     if (where.lockedUntil === null) {
@@ -73,6 +79,7 @@ export function makeClaimPrisma() {
           key: data.key,
           state: data.state ?? 'PENDING',
           lockedUntil: data.lockedUntil ?? null,
+          ownerToken: data.ownerToken ?? null,
           result: data.result ?? null,
         };
         rows.set(row.key, row);
@@ -95,6 +102,7 @@ export function makeClaimPrisma() {
             key: item.key,
             state: item.state ?? 'PENDING',
             lockedUntil: item.lockedUntil ?? null,
+            ownerToken: item.ownerToken ?? null,
             result: item.result ?? null,
           });
           count += 1;
@@ -107,12 +115,21 @@ export function makeClaimPrisma() {
           if (!matches(row, where)) continue;
           if (data.state !== undefined) row.state = data.state;
           if (data.lockedUntil !== undefined) row.lockedUntil = data.lockedUntil;
+          if (data.ownerToken !== undefined) row.ownerToken = data.ownerToken;
           if (data.result !== undefined) row.result = data.result;
           count += 1;
         }
         return { count };
       },
-      findUnique: async ({ where }: { where: { key: string } }) => rows.get(where.key) ?? null,
+      findUnique: async ({ where }: { where: { key: string } }) => {
+        const row = rows.get(where.key);
+        return row ? { ...row } : null;
+      },
+      count: async ({ where }: { where: Where }) => {
+        let count = 0;
+        for (const row of rows.values()) if (matches(row, where)) count += 1;
+        return count;
+      },
       deleteMany: async ({ where }: { where: Where }) => {
         let count = 0;
         for (const row of [...rows.values()]) {
