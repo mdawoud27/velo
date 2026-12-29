@@ -17,6 +17,7 @@ import {
   BillingScheduler,
   CleanupScheduler,
   DueDateScheduler,
+  RealtimeEvictionRelayScheduler,
   ScheduledExportScheduler,
 } from 'src/queue/schedulers';
 import {
@@ -116,6 +117,8 @@ export async function createTestApp(
     .overrideProvider(CleanupScheduler)
     .useValue({})
     .overrideProvider(ScheduledExportScheduler)
+    .useValue({})
+    .overrideProvider(RealtimeEvictionRelayScheduler)
     .useValue({})
     .compile();
 

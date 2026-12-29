@@ -11,7 +11,10 @@ function makeEmailQueue() {
 }
 
 function makeRedis(locked = true) {
-  return { acquireCronLock: jest.fn().mockResolvedValue(locked) } as any;
+  return {
+    acquireCronLockWithToken: jest.fn().mockResolvedValue(locked ? 'lock-token' : null),
+    releaseCronLock: jest.fn().mockResolvedValue(true),
+  } as any;
 }
 
 function makeLogger() {
@@ -23,16 +26,18 @@ describe('DueDateScheduler', () => {
   let prisma: ReturnType<typeof makePrisma>;
   let emailQueue: ReturnType<typeof makeEmailQueue>;
   let redis: ReturnType<typeof makeRedis>;
+  let logger: ReturnType<typeof makeLogger>;
 
   beforeEach(() => {
     prisma = makePrisma();
     emailQueue = makeEmailQueue();
     redis = makeRedis(true);
-    scheduler = new DueDateScheduler(prisma, emailQueue, redis, makeLogger());
+    logger = makeLogger();
+    scheduler = new DueDateScheduler(prisma, emailQueue, redis, logger);
   });
 
   it('skips execution if cron lock acquisition fails', async () => {
-    redis.acquireCronLock.mockResolvedValueOnce(false);
+    redis.acquireCronLockWithToken.mockResolvedValueOnce(null);
     await scheduler.runNow();
 
     expect(prisma.task.findMany).not.toHaveBeenCalled();
@@ -57,5 +62,60 @@ describe('DueDateScheduler', () => {
         dueDateKey: task.dueDate.toISOString().slice(0, 10),
       }),
     );
+  });
+
+  // ---------- cron lock ownership ----------
+
+  describe('cron lock', () => {
+    const task = () => ({
+      id: 't-1',
+      title: 'Finish report',
+      dueDate: new Date(Date.now() + 12 * 3600 * 1000),
+      assignee: { id: 'u-1', email: 'u1@test.com', name: 'User 1' },
+    });
+
+    it('keeps the lock after a successful run so a late replica cannot repeat the reminders', async () => {
+      prisma.task.findMany.mockResolvedValueOnce([task()]);
+
+      await scheduler.runNow();
+
+      expect(emailQueue.addDueReminderEmail).toHaveBeenCalledTimes(1);
+      expect(redis.releaseCronLock).not.toHaveBeenCalled();
+    });
+
+    it('keeps the lock when the run found nothing to send', async () => {
+      prisma.task.findMany.mockResolvedValueOnce([]);
+
+      await scheduler.runNow();
+
+      expect(redis.releaseCronLock).not.toHaveBeenCalled();
+    });
+
+    it('gives the lock back when the run fails', async () => {
+      prisma.task.findMany.mockRejectedValueOnce(new Error('DB down'));
+
+      await scheduler.runNow();
+
+      expect(logger.error).toHaveBeenCalled();
+      expect(redis.releaseCronLock).toHaveBeenCalledWith('due-date-reminders', 'lock-token');
+    });
+
+    it('keeps the lock when one task fails but the run finishes', async () => {
+      prisma.task.findMany.mockResolvedValueOnce([task(), { ...task(), id: 't-2' }]);
+      emailQueue.addDueReminderEmail.mockRejectedValueOnce(new Error('queue down'));
+
+      await scheduler.runNow();
+
+      expect(emailQueue.addDueReminderEmail).toHaveBeenCalledTimes(2);
+      expect(redis.releaseCronLock).not.toHaveBeenCalled();
+    });
+
+    it('does not fail the handler when the release itself throws', async () => {
+      prisma.task.findMany.mockRejectedValueOnce(new Error('DB down'));
+      redis.releaseCronLock.mockRejectedValueOnce(new Error('redis down'));
+
+      await expect(scheduler.runNow()).resolves.toBeUndefined();
+      expect(logger.warn).toHaveBeenCalled();
+    });
   });
 });

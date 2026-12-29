@@ -12,6 +12,8 @@ export interface ClaimRow {
   ownerToken: string | null;
   dispatchedAt: Date | null;
   result: string | null;
+  projectId: string | null;
+  requesterId: string | null;
 }
 
 type Where = {
@@ -92,6 +94,8 @@ export function makeClaimPrisma() {
           ownerToken: data.ownerToken ?? null,
           dispatchedAt: data.dispatchedAt ?? null,
           result: data.result ?? null,
+          projectId: data.projectId ?? null,
+          requesterId: data.requesterId ?? null,
         };
         rows.set(row.key, row);
         return row;
@@ -116,6 +120,8 @@ export function makeClaimPrisma() {
             ownerToken: item.ownerToken ?? null,
             dispatchedAt: item.dispatchedAt ?? null,
             result: item.result ?? null,
+            projectId: item.projectId ?? null,
+            requesterId: item.requesterId ?? null,
           });
           count += 1;
         }
@@ -130,6 +136,8 @@ export function makeClaimPrisma() {
           if (data.ownerToken !== undefined) row.ownerToken = data.ownerToken;
           if (data.dispatchedAt !== undefined) row.dispatchedAt = data.dispatchedAt;
           if (data.result !== undefined) row.result = data.result;
+          if (data.projectId !== undefined) row.projectId = data.projectId;
+          if (data.requesterId !== undefined) row.requesterId = data.requesterId;
           count += 1;
         }
         return { count };

@@ -14,7 +14,10 @@ function makeEmailQueue() {
 }
 
 function makeRedis(locked = true) {
-  return { acquireCronLock: jest.fn().mockResolvedValue(locked) } as any;
+  return {
+    acquireCronLockWithToken: jest.fn().mockResolvedValue(locked ? 'lock-token' : null),
+    releaseCronLock: jest.fn().mockResolvedValue(true),
+  } as any;
 }
 
 function makeLogger() {
@@ -40,7 +43,7 @@ describe('BillingScheduler', () => {
 
   describe('warnExpiringSubscriptions', () => {
     it('skips execution when cron lock acquisition fails', async () => {
-      redis.acquireCronLock.mockResolvedValueOnce(false);
+      redis.acquireCronLockWithToken.mockResolvedValueOnce(null);
 
       await scheduler.warnExpiringSubscriptions();
 
@@ -102,7 +105,7 @@ describe('BillingScheduler', () => {
 
   describe('downgradeExpiredSubscriptions', () => {
     it('skips execution when cron lock acquisition fails', async () => {
-      redis.acquireCronLock.mockResolvedValueOnce(false);
+      redis.acquireCronLockWithToken.mockResolvedValueOnce(null);
 
       await scheduler.downgradeExpiredSubscriptions();
 
@@ -135,6 +138,75 @@ describe('BillingScheduler', () => {
         expect.any(Error),
         'BillingScheduler',
       );
+    });
+  });
+
+  // ---------- cron lock ownership ----------
+
+  describe('cron lock', () => {
+    const org = (id: string, email: string) => ({
+      id,
+      name: `Org ${id}`,
+      plan: 'PRO',
+      stripeCurrentPeriodEnd: new Date(Date.now() + 3 * 24 * 60 * 60 * 1000),
+      members: [{ user: { email, name: 'Owner', notifPreferences: null } }],
+    });
+
+    it('keeps the expiry-warning lock after a successful run', async () => {
+      prisma.organization.findMany.mockResolvedValueOnce([org('org-1', 'owner@acme.test')]);
+
+      await scheduler.warnExpiringSubscriptions();
+
+      expect(emailQueue.addSubscriptionExpiryWarning).toHaveBeenCalledTimes(1);
+      expect(redis.releaseCronLock).not.toHaveBeenCalled();
+    });
+
+    it('gives the expiry-warning lock back when the run fails', async () => {
+      prisma.organization.findMany.mockRejectedValueOnce(new Error('DB down'));
+
+      await scheduler.warnExpiringSubscriptions();
+
+      expect(redis.releaseCronLock).toHaveBeenCalledWith(
+        'subscription-expiry-warnings',
+        'lock-token',
+      );
+    });
+
+    it('keeps the expiry-warning lock when one org fails but the run finishes', async () => {
+      prisma.organization.findMany.mockResolvedValueOnce([
+        org('org-1', 'owner@acme.test'),
+        org('org-2', 'owner@beta.test'),
+      ]);
+      emailQueue.addSubscriptionExpiryWarning.mockRejectedValueOnce(new Error('queue down'));
+
+      await scheduler.warnExpiringSubscriptions();
+
+      expect(emailQueue.addSubscriptionExpiryWarning).toHaveBeenCalledTimes(2);
+      expect(redis.releaseCronLock).not.toHaveBeenCalled();
+    });
+
+    it('keeps the downgrade lock after a successful run', async () => {
+      prisma.organization.updateMany.mockResolvedValueOnce({ count: 2 });
+
+      await scheduler.downgradeExpiredSubscriptions();
+
+      expect(redis.releaseCronLock).not.toHaveBeenCalled();
+    });
+
+    it('gives the downgrade lock back when the run fails', async () => {
+      prisma.organization.updateMany.mockRejectedValueOnce(new Error('DB down'));
+
+      await scheduler.downgradeExpiredSubscriptions();
+
+      expect(redis.releaseCronLock).toHaveBeenCalledWith('subscription-downgrade', 'lock-token');
+    });
+
+    it('does not fail the handler when the release itself throws', async () => {
+      prisma.organization.updateMany.mockRejectedValueOnce(new Error('DB down'));
+      redis.releaseCronLock.mockRejectedValueOnce(new Error('redis down'));
+
+      await expect(scheduler.downgradeExpiredSubscriptions()).resolves.toBeUndefined();
+      expect(logger.warn).toHaveBeenCalled();
     });
   });
 });
