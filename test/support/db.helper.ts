@@ -15,6 +15,7 @@ export async function resetDatabase(prisma: PrismaService, redis?: RedisService)
       prisma.auditLog.deleteMany(),
       prisma.stripeEvent.deleteMany(),
       prisma.sideEffectClaim.deleteMany(),
+      prisma.evictionOutbox.deleteMany(),
       prisma.task.deleteMany(),
       prisma.projectMember.deleteMany(),
       prisma.project.deleteMany(),

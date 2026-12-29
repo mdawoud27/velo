@@ -11,7 +11,9 @@ import { CacheService } from 'src/cache/cache.service';
 import { NotificationsService } from 'src/notifications/notifications.service';
 import { RealtimeGateway } from 'src/realtime/realtime.gateway';
 import { LoggerService } from 'src/logger/logger.service';
-import { EmailQueueService, RealtimeEvictionQueueService } from 'src/queue/services';
+import { EmailQueueService } from 'src/queue/services';
+import { EvictionOutboxService } from 'src/queue/services/eviction-outbox.service';
+import { RealtimeEvictionJobType } from 'src/queue/constants';
 
 @Injectable()
 export class TeamsService {
@@ -22,7 +24,7 @@ export class TeamsService {
     private readonly gateway: RealtimeGateway,
     private readonly notifications: NotificationsService,
     private readonly logger: LoggerService,
-    private readonly realtimeEvictionQueue: RealtimeEvictionQueueService,
+    private readonly evictionOutbox: EvictionOutboxService,
     private readonly emailQueue: EmailQueueService,
   ) {}
 
@@ -288,8 +290,17 @@ export class TeamsService {
       throw new ResourceNotFoundException('TeamMember', userId);
     }
 
-    await this.prisma.teamMember.delete({
-      where: { userId_teamId: { userId, teamId } },
+    await this.prisma.$transaction(async (tx) => {
+      await tx.teamMember.delete({
+        where: { userId_teamId: { userId, teamId } },
+      });
+
+      // The eviction intent commits with the delete, so a Redis failure can no longer
+      // leave a removed member subscribed to the room.
+      await this.evictionOutbox.record(tx, {
+        type: RealtimeEvictionJobType.EVICT_FROM_ROOM,
+        payload: { userId, room: `team:${teamId}`, reason: 'Removed from team' },
+      });
     });
 
     this.activity.log({
@@ -307,19 +318,7 @@ export class TeamsService {
     ]);
 
     this.gateway.emitTeamMemberRemoved(teamId, userId);
-    void this.realtimeEvictionQueue
-      .enqueueEviction({
-        userId,
-        room: `team:${teamId}`,
-        reason: 'Removed from team',
-      })
-      .catch((err: unknown) =>
-        this.logger.error(
-          'Failed to queue eviction job',
-          err instanceof Error ? err : undefined,
-          TeamsService.name,
-        ),
-      );
+    this.evictionOutbox.kick();
 
     if (userId !== actorId) {
       void this.notifications

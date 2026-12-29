@@ -7,6 +7,8 @@ import { TaskStatus } from '@prisma/client';
 import { ASSIGNEE_WITH_PREFS_SELECT } from 'src/tasks/constants';
 import { LoggerService } from 'src/logger/logger.service';
 
+const LOCK_KEY = 'due-date-reminders';
+
 @Injectable()
 export class DueDateScheduler {
   constructor(
@@ -18,14 +20,14 @@ export class DueDateScheduler {
 
   @Cron(CronExpression.EVERY_DAY_AT_8AM, { timeZone: 'UTC' })
   async sendDueDateReminders(): Promise<void> {
-    try {
-      // Multi-instance guard: only one instance processes this per day
-      const locked = await this.redis.acquireCronLock('due-date-reminders', 3600);
-      if (!locked) {
-        this.logger.debug('Due-date reminders already running on another instance — skipping');
-        return;
-      }
+    // Multi-instance guard: only one instance processes this per day
+    const lockToken = await this.redis.acquireCronLockWithToken(LOCK_KEY, 3600);
+    if (!lockToken) {
+      this.logger.debug('Due-date reminders already running on another instance — skipping');
+      return;
+    }
 
+    try {
       this.logger.log('Running due-date reminder cron');
 
       // Window: tasks due in the NEXT 24 hours (not already overdue)
@@ -88,6 +90,24 @@ export class DueDateScheduler {
       this.logger.error(
         'Due-date reminder cron failed',
         err instanceof Error ? err : undefined,
+        DueDateScheduler.name,
+      );
+      await this.releaseFailedRun(LOCK_KEY, lockToken);
+    }
+  }
+
+  /**
+   * Gives the lock back only when the run produced nothing. A successful run keeps it
+   * until its TTL runs out: the reminders are already queued, and a replica that reaches
+   * the cron late must not queue them a second time.
+   */
+  private async releaseFailedRun(key: string, token: string): Promise<void> {
+    try {
+      await this.redis.releaseCronLock(key, token);
+    } catch (err: unknown) {
+      // The TTL is the fallback, so a failed release must not fail the handler.
+      this.logger.warn(
+        `Could not release cron lock ${key}: ${err instanceof Error ? err.message : String(err)}; it will expire with its TTL`,
         DueDateScheduler.name,
       );
     }

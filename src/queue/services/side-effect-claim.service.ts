@@ -16,11 +16,23 @@ export const DEFAULT_CLAIM_LEASE_MS = 2 * 60 * 1000;
 /** A published result must not be lost after the effect landed, so retry the write. */
 const RESULT_PERSIST_ATTEMPTS = 3;
 
+/** The request a claimed effect belongs to, recorded on the row when it is taken. */
+export interface ClaimIdentity {
+  projectId: string | null;
+  requesterId: string | null;
+}
+
 export interface ClaimOptions {
   /** Lease length for the claims taken, in milliseconds. */
   leaseMs?: number;
   /** Clock override, so tests can place a claim in the past or the future. */
   now?: Date;
+  /**
+   * Whose request the effect belongs to. Written to the rows this invocation takes, so a
+   * later reader can authorize a status poll once queue retention has dropped the job
+   * that carried the same identity.
+   */
+  identity?: Partial<ClaimIdentity>;
 }
 
 /**
@@ -58,6 +70,8 @@ export interface ClaimSnapshot {
   result: string | null;
   ownerToken: string | null;
   lockedUntil: Date | null;
+  projectId: string | null;
+  requesterId: string | null;
 }
 
 type ClaimTx = Prisma.TransactionClient;
@@ -133,7 +147,7 @@ export class SideEffectClaimService {
       const acquired: string[] = [];
 
       for (const key of unique) {
-        const outcome = await this.take(tx, key, leaseEnd, now, token);
+        const outcome = await this.take(tx, key, leaseEnd, now, token, options.identity);
         if (outcome.status === 'acquired') {
           acquired.push(key);
           continue;
@@ -228,7 +242,14 @@ export class SideEffectClaimService {
   async lookup(key: string): Promise<ClaimSnapshot | null> {
     return this.prisma.sideEffectClaim.findUnique({
       where: { key },
-      select: { state: true, result: true, ownerToken: true, lockedUntil: true },
+      select: {
+        state: true,
+        result: true,
+        ownerToken: true,
+        lockedUntil: true,
+        projectId: true,
+        requesterId: true,
+      },
     });
   }
 
@@ -328,6 +349,7 @@ export class SideEffectClaimService {
     leaseEnd: Date,
     now: Date,
     token: string,
+    identity?: Partial<ClaimIdentity>,
   ): Promise<TakeOutcome> {
     // `skipDuplicates` compiles to INSERT ... ON CONFLICT DO NOTHING, so a key that is
     // already claimed reports zero rows instead of raising a unique violation. Raising
@@ -335,7 +357,14 @@ export class SideEffectClaimService {
     // could not run inside it.
     const inserted = await tx.sideEffectClaim.createMany({
       data: [
-        { key, state: SideEffectClaimState.PENDING, lockedUntil: leaseEnd, ownerToken: token },
+        {
+          key,
+          state: SideEffectClaimState.PENDING,
+          lockedUntil: leaseEnd,
+          ownerToken: token,
+          projectId: identity?.projectId ?? null,
+          requesterId: identity?.requesterId ?? null,
+        },
       ],
       skipDuplicates: true,
     });
@@ -362,6 +391,8 @@ export class SideEffectClaimService {
         ownerToken: token,
         dispatchedAt: null,
         result: null,
+        projectId: identity?.projectId ?? null,
+        requesterId: identity?.requesterId ?? null,
       },
     });
     if (takeover.count === 1) return { status: 'acquired' };

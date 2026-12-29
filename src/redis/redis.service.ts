@@ -141,6 +141,48 @@ export class RedisService implements OnModuleDestroy {
     return result === 'OK';
   }
 
+  /**
+   * Same guard, but returns the token that owns the lock, so the holder can release
+   * only its own lock. A run that outlived the TTL and was taken over by another host
+   * must not delete that host's lock when it finally finishes.
+   */
+  async acquireCronLockWithToken(lockKey: string, ttlSeconds: number): Promise<string | null> {
+    this.validateTtl(ttlSeconds);
+    const token = randomUUID();
+    const result = await this.client.set(`cron:lock:${lockKey}`, token, 'EX', ttlSeconds, 'NX');
+    return result === 'OK' ? token : null;
+  }
+
+  /**
+   * Frees a cron lock so a partial run does not block the next one until the TTL ends.
+   * With a token only the lock this run acquired is deleted. A failure here is logged
+   * and swallowed: the TTL is the fallback, and a cron handler must not fail on it.
+   */
+  async releaseCronLock(lockKey: string, token?: string): Promise<boolean> {
+    try {
+      if (!token) {
+        await this.client.del(`cron:lock:${lockKey}`);
+        return true;
+      }
+
+      const script = `
+        if redis.call("get", KEYS[1]) == ARGV[1] then
+          return redis.call("del", KEYS[1])
+        else
+          return 0
+        end
+      `;
+      const result = await this.client.eval(script, 1, `cron:lock:${lockKey}`, token);
+      return result === 1;
+    } catch (err: unknown) {
+      this.logger.warn(
+        `Could not release cron lock ${lockKey}: ${err instanceof Error ? err.message : String(err)}; it will expire on its own`,
+        RedisService.name,
+      );
+      return false;
+    }
+  }
+
   private validateTtl(ttl: number): void {
     if (!Number.isInteger(ttl) || ttl <= 0) {
       throw new Error(`Invalid TTL: must be a positive integer, got ${ttl}`);
