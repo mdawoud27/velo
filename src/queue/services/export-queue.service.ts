@@ -8,10 +8,12 @@ import { ResourceNotFoundException } from 'src/common/exceptions';
 import { EXPORT_JOB_OPTIONS, EXPORT_QUEUE, ExportJobType } from '../constants';
 import {
   BiweeklyProjectsReportJobData,
+  ExportClaimContext,
   ExportJobResult,
   JobStatusResponse,
   MonthlyOrgReportJobData,
   ProjectExportJobData,
+  StoredExportResult,
   WeeklyTasksReportJobData,
 } from '../interfaces';
 import { SideEffectClaimService } from './side-effect-claim.service';
@@ -81,7 +83,10 @@ export class ExportQueueService {
     requesterId: string,
   ): Promise<JobStatusResponse> {
     const job = await this.queue.getJob(jobId);
-    if (!job) throw new ResourceNotFoundException('Export job', jobId);
+
+    // The queue drops a completed job after `removeOnComplete` completions. The file is
+    // still on Cloudinary, so the claim result answers the poll instead of a 404.
+    if (!job) return this.completedFromClaim(jobId, projectId, requesterId);
 
     const jobData = job.data as Partial<ProjectExportJobData>;
 
@@ -122,6 +127,56 @@ export class ExportQueueService {
       filename: state === 'completed' ? (result?.filename ?? null) : null,
       rowCount: state === 'completed' ? (result?.rowCount ?? null) : null,
       failedReason: state === 'failed' ? job.failedReason : null,
+    };
+  }
+
+  /**
+   * Status for a job the queue no longer holds. Only a completed export can answer: its
+   * claim recorded the URL and the request it belongs to. Anything else is the same 404
+   * the endpoint gave before, because there is nothing left to report.
+   */
+  private async completedFromClaim(
+    jobId: string,
+    projectId: string,
+    requesterId: string,
+  ): Promise<JobStatusResponse> {
+    const claimKey = exportClaimKey(jobId);
+    const claim = await this.claims.lookup(claimKey);
+    if (!claim) throw new ResourceNotFoundException('Export job', jobId);
+
+    if (claim.state === SideEffectClaimState.UNCERTAIN) {
+      return {
+        jobId,
+        status: 'failed',
+        progress: 0,
+        downloadUrl: null,
+        filename: null,
+        rowCount: null,
+        failedReason: claimUncertainMessage([claimKey]),
+      };
+    }
+
+    const stored = await this.claims.result<StoredExportResult>(claimKey);
+    if (claim.state !== SideEffectClaimState.DONE || !stored) {
+      throw new ResourceNotFoundException('Export job', jobId);
+    }
+
+    const context: Partial<ExportClaimContext> = stored.context ?? {};
+    if (context.projectId !== projectId) {
+      throw new ResourceNotFoundException('Export job', jobId);
+    }
+    if (context.requesterId !== requesterId) {
+      throw new ForbiddenException('You do not have access to this export job');
+    }
+
+    return {
+      jobId,
+      status: 'completed',
+      progress: 100,
+      downloadUrl: stored.downloadUrl,
+      filename: stored.filename,
+      rowCount: stored.rowCount,
+      failedReason: null,
     };
   }
 }

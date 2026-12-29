@@ -14,7 +14,10 @@ function makeEmailQueue() {
 }
 
 function makeRedis(locked = true) {
-  return { acquireCronLock: jest.fn().mockResolvedValue(locked) } as any;
+  return {
+    acquireCronLockWithToken: jest.fn().mockResolvedValue(locked ? 'lock-token' : null),
+    releaseCronLock: jest.fn().mockResolvedValue(true),
+  } as any;
 }
 
 function makeLogger() {
@@ -40,7 +43,7 @@ describe('BillingScheduler', () => {
 
   describe('warnExpiringSubscriptions', () => {
     it('skips execution when cron lock acquisition fails', async () => {
-      redis.acquireCronLock.mockResolvedValueOnce(false);
+      redis.acquireCronLockWithToken.mockResolvedValueOnce(null);
 
       await scheduler.warnExpiringSubscriptions();
 
@@ -102,7 +105,7 @@ describe('BillingScheduler', () => {
 
   describe('downgradeExpiredSubscriptions', () => {
     it('skips execution when cron lock acquisition fails', async () => {
-      redis.acquireCronLock.mockResolvedValueOnce(false);
+      redis.acquireCronLockWithToken.mockResolvedValueOnce(null);
 
       await scheduler.downgradeExpiredSubscriptions();
 

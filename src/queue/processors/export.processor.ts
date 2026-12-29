@@ -7,6 +7,7 @@ import { CloudinaryService } from 'src/cloudinary/cloudinary.service';
 import { TaskStatus } from '@prisma/client';
 import {
   BiweeklyProjectsReportJobData,
+  ExportClaimContext,
   ExportJobResult,
   MonthlyOrgReportJobData,
   ProjectExportJobData,
@@ -76,67 +77,74 @@ export class ExportProcessor extends WorkerHost {
 
     // The job id carries the request discriminator, so a retry of this job collapses
     // onto this claim while a new request gets its own.
-    return this.runGuarded(job, [exportClaimKey(String(job.id))], async (markDispatched) => {
-      await job.updateProgress(10);
+    return this.runGuarded(
+      job,
+      [exportClaimKey(String(job.id))],
+      async (markDispatched) => {
+        await job.updateProgress(10);
 
-      const tasks = await this.prisma.task.findMany({
-        where: { projectId, deletedAt: null },
-        include: {
-          assignee: { select: { name: true, email: true } },
-          creator: { select: { name: true } },
-          _count: { select: { comments: true } },
-        },
-        orderBy: { createdAt: 'desc' },
-      });
+        const tasks = await this.prisma.task.findMany({
+          where: { projectId, deletedAt: null },
+          include: {
+            assignee: { select: { name: true, email: true } },
+            creator: { select: { name: true } },
+            _count: { select: { comments: true } },
+          },
+          orderBy: { createdAt: 'desc' },
+        });
 
-      await job.updateProgress(40);
+        await job.updateProgress(40);
 
-      const rows: TaskRow[] = tasks.map((t) => ({
-        title: t.title,
-        status: t.status,
-        priority: t.priority,
-        assigneeName: t.assignee?.name ?? 'Unassigned',
-        dueDate: t.dueDate ? t.dueDate.toLocaleDateString() : '—',
-        tags: t.tags.join(', '),
-        commentsCount: t._count.comments,
-        createdAt: t.createdAt.toLocaleDateString(),
-      }));
+        const rows: TaskRow[] = tasks.map((t) => ({
+          title: t.title,
+          status: t.status,
+          priority: t.priority,
+          assigneeName: t.assignee?.name ?? 'Unassigned',
+          dueDate: t.dueDate ? t.dueDate.toLocaleDateString() : '—',
+          tags: t.tags.join(', '),
+          commentsCount: t._count.comments,
+          createdAt: t.createdAt.toLocaleDateString(),
+        }));
 
-      const workbook = new ExcelJS.Workbook();
-      workbook.creator = 'Velo';
-      workbook.created = new Date();
+        const workbook = new ExcelJS.Workbook();
+        workbook.creator = 'Velo';
+        workbook.created = new Date();
 
-      buildTasksSheet(workbook, 'Tasks', rows);
-      addSummarySheet(workbook, {
-        total: tasks.length,
-        done: tasks.filter((t) => t.status === TaskStatus.DONE).length,
-        inProgress: tasks.filter((t) => t.status === 'IN_PROGRESS').length,
-        overdue: tasks.filter(
-          (t) => t.dueDate && t.dueDate < new Date() && t.status !== TaskStatus.DONE,
-        ).length,
-        period: `As of ${new Date().toLocaleDateString()}`,
-      });
+        buildTasksSheet(workbook, 'Tasks', rows);
+        addSummarySheet(workbook, {
+          total: tasks.length,
+          done: tasks.filter((t) => t.status === TaskStatus.DONE).length,
+          inProgress: tasks.filter((t) => t.status === 'IN_PROGRESS').length,
+          overdue: tasks.filter(
+            (t) => t.dueDate && t.dueDate < new Date() && t.status !== TaskStatus.DONE,
+          ).length,
+          period: `As of ${new Date().toLocaleDateString()}`,
+        });
 
-      await job.updateProgress(70);
+        await job.updateProgress(70);
 
-      const buffer = await workbookToBuffer(workbook);
+        const buffer = await workbookToBuffer(workbook);
 
-      await markDispatched();
-      const result = await this.cloudinary.uploadBuffer(
-        buffer,
-        filename,
-        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-        'velo/exports',
-      );
+        await markDispatched();
+        const result = await this.cloudinary.uploadBuffer(
+          buffer,
+          filename,
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          'velo/exports',
+        );
 
-      this.logger.log(`Project export complete: ${result.secureUrl}`);
+        this.logger.log(`Project export complete: ${result.secureUrl}`);
 
-      return {
-        downloadUrl: result.secureUrl,
-        filename,
-        rowCount: tasks.length,
-      };
-    });
+        return {
+          downloadUrl: result.secureUrl,
+          filename,
+          rowCount: tasks.length,
+        };
+      },
+      // The status endpoint authorizes a poll from the job's data, which the queue
+      // drops with the job, so the claim result keeps the request it belongs to.
+      { projectId, requesterId: job.data.requesterId },
+    );
   }
 
   // Scheduled: weekly tasks report
@@ -462,6 +470,7 @@ export class ExportProcessor extends WorkerHost {
     job: Job,
     keys: string[],
     produce: (markDispatched: MarkDispatched) => Promise<ExportJobResult>,
+    context?: ExportClaimContext,
   ): Promise<ExportJobResult> {
     const acquisition = await this.claims.acquire(keys);
 
@@ -501,7 +510,11 @@ export class ExportProcessor extends WorkerHost {
     // The workbook exists, so its URL is persisted before anything else that can
     // fail. A failed write releases the claim instead of leaving it done with no
     // result, so a retry republishes rather than returning an empty download URL.
-    await this.claims.complete(acquisition.acquired, token, result);
+    await this.claims.complete(
+      acquisition.acquired,
+      token,
+      context ? { ...result, context } : result,
+    );
     await this.reportProgress(job, 100);
 
     return result;

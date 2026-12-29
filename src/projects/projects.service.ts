@@ -28,7 +28,8 @@ import { KanbanBoard, ProjectSummary } from './interfaces';
 import { RealtimeGateway } from 'src/realtime/realtime.gateway';
 import { NotificationsService } from 'src/notifications/notifications.service';
 import { LoggerService } from 'src/logger/logger.service';
-import { RealtimeEvictionQueueService } from 'src/queue/services';
+import { RealtimeEvictionJobType } from 'src/queue/constants';
+import { EvictionOutboxService } from 'src/queue/services/eviction-outbox.service';
 
 @Injectable()
 export class ProjectsService {
@@ -40,7 +41,7 @@ export class ProjectsService {
     private readonly gateway: RealtimeGateway,
     private readonly notifications: NotificationsService,
     private readonly logger: LoggerService,
-    private readonly realtimeEvictionQueue: RealtimeEvictionQueueService,
+    private readonly evictionOutbox: EvictionOutboxService,
   ) {}
 
   async createProject(orgId: string, teamId: string, dto: CreateProjectDto, actorId: string) {
@@ -360,8 +361,23 @@ export class ProjectsService {
 
     let deletedMember: ProjectMember;
     try {
-      deletedMember = await this.prisma.projectMember.delete({
-        where: { userId_projectId: { userId: dto.userId, projectId } },
+      deletedMember = await this.prisma.$transaction(async (tx) => {
+        const member = await tx.projectMember.delete({
+          where: { userId_projectId: { userId: dto.userId, projectId } },
+        });
+
+        // The eviction intent commits with the delete, so a Redis failure can no longer
+        // leave a removed member subscribed to the room.
+        await this.evictionOutbox.record(tx, {
+          type: RealtimeEvictionJobType.EVICT_FROM_ROOM,
+          payload: {
+            userId: dto.userId,
+            room: `project:${projectId}`,
+            reason: 'Removed from project',
+          },
+        });
+
+        return member;
       });
     } catch (err) {
       if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2025') {
@@ -388,19 +404,7 @@ export class ProjectsService {
     ]);
 
     this.gateway.emitProjectMemberRemoved(projectId, dto.userId);
-    void this.realtimeEvictionQueue
-      .enqueueEviction({
-        userId: dto.userId,
-        room: `project:${projectId}`,
-        reason: 'Removed from project',
-      })
-      .catch((err: unknown) =>
-        this.logger.error(
-          'Failed to queue eviction job',
-          err instanceof Error ? err : undefined,
-          ProjectsService.name,
-        ),
-      );
+    this.evictionOutbox.kick();
 
     if (dto.userId !== actorId) {
       void this.notifications

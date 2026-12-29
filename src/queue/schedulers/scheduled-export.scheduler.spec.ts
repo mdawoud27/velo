@@ -9,7 +9,10 @@ function makePrisma() {
 }
 
 function makeRedis(locked = true) {
-  return { acquireCronLock: jest.fn().mockResolvedValue(locked) } as any;
+  return {
+    acquireCronLockWithToken: jest.fn().mockResolvedValue(locked ? 'lock-token' : null),
+    releaseCronLock: jest.fn().mockResolvedValue(true),
+  } as any;
 }
 
 function makeExportQueue() {
@@ -53,7 +56,7 @@ describe('ScheduledExportScheduler', () => {
 
   describe('scheduleWeeklyTasksReports', () => {
     it('skips when lock is not acquired', async () => {
-      redis.acquireCronLock.mockResolvedValueOnce(false);
+      redis.acquireCronLockWithToken.mockResolvedValueOnce(null);
 
       await scheduler.scheduleWeeklyTasksReports();
 
@@ -104,7 +107,7 @@ describe('ScheduledExportScheduler', () => {
 
   describe('scheduleBiweeklyProjectsReports', () => {
     it('skips when lock is not acquired', async () => {
-      redis.acquireCronLock.mockResolvedValueOnce(false);
+      redis.acquireCronLockWithToken.mockResolvedValueOnce(null);
 
       await scheduler.scheduleBiweeklyProjectsReports();
 
@@ -139,7 +142,7 @@ describe('ScheduledExportScheduler', () => {
 
   describe('scheduleMonthlyOrgReports', () => {
     it('skips when lock is not acquired', async () => {
-      redis.acquireCronLock.mockResolvedValueOnce(false);
+      redis.acquireCronLockWithToken.mockResolvedValueOnce(null);
 
       await scheduler.scheduleMonthlyOrgReports();
 

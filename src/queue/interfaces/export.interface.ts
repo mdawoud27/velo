@@ -43,6 +43,21 @@ export interface ExportJobResult {
   rowCount: number;
 }
 
+/**
+ * The request an export belongs to, stored with its claim result. The queue drops a
+ * completed job after `removeOnComplete` jobs, and the status endpoint still has to
+ * answer for it, so the identity it authorizes with has to outlive the job.
+ */
+export interface ExportClaimContext {
+  projectId: string;
+  requesterId: string;
+}
+
+/** What a completed export leaves behind once its job is gone. */
+export interface StoredExportResult extends ExportJobResult {
+  context?: ExportClaimContext;
+}
+
 export interface JobStatusResponse {
   jobId: string;
   status: 'waiting' | 'active' | 'completed' | 'failed' | 'delayed';

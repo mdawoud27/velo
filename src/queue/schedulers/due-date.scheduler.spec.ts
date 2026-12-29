@@ -11,7 +11,10 @@ function makeEmailQueue() {
 }
 
 function makeRedis(locked = true) {
-  return { acquireCronLock: jest.fn().mockResolvedValue(locked) } as any;
+  return {
+    acquireCronLockWithToken: jest.fn().mockResolvedValue(locked ? 'lock-token' : null),
+    releaseCronLock: jest.fn().mockResolvedValue(true),
+  } as any;
 }
 
 function makeLogger() {
@@ -32,7 +35,7 @@ describe('DueDateScheduler', () => {
   });
 
   it('skips execution if cron lock acquisition fails', async () => {
-    redis.acquireCronLock.mockResolvedValueOnce(false);
+    redis.acquireCronLockWithToken.mockResolvedValueOnce(null);
     await scheduler.runNow();
 
     expect(prisma.task.findMany).not.toHaveBeenCalled();

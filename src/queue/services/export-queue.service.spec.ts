@@ -208,6 +208,43 @@ describe('ExportQueueService', () => {
       expect(result.failedReason).toMatch(/may have completed side effect report:job-1/);
     });
 
+    it('answers from the claim result once the job has been removed from the queue', async () => {
+      // Retention dropped the completed job; the file is still on Cloudinary.
+      queue.getJob.mockResolvedValueOnce(null);
+      const { acquired, token } = await claims.acquire(['report:job-1']);
+      await claims.complete(acquired, token, {
+        downloadUrl: 'https://dl.url',
+        filename: 'f.xlsx',
+        rowCount: 10,
+        context: { projectId: 'p-1', requesterId: 'u-1' },
+      });
+
+      const result = await service.getJobStatus('job-1', 'p-1', 'u-1');
+
+      expect(result.status).toBe('completed');
+      expect(result.downloadUrl).toBe('https://dl.url');
+      expect(result.filename).toBe('f.xlsx');
+      expect(result.rowCount).toBe(10);
+    });
+
+    it('still refuses a removed job to another project or requester', async () => {
+      queue.getJob.mockResolvedValue(null);
+      const { acquired, token } = await claims.acquire(['report:job-2']);
+      await claims.complete(acquired, token, {
+        downloadUrl: 'https://dl.url',
+        filename: 'f.xlsx',
+        rowCount: 10,
+        context: { projectId: 'p-1', requesterId: 'u-1' },
+      });
+
+      await expect(service.getJobStatus('job-2', 'other-project', 'u-1')).rejects.toThrow(
+        ResourceNotFoundException,
+      );
+      await expect(service.getJobStatus('job-2', 'p-1', 'other-user')).rejects.toThrow(
+        ForbiddenException,
+      );
+    });
+
     it('reports a completed job whose claim is done with its recorded result', async () => {
       queue.getJob.mockResolvedValueOnce({
         data: { projectId: 'p-1', requesterId: 'u-1' },

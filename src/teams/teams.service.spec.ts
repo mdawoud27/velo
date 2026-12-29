@@ -52,8 +52,8 @@ function makeNotifications() {
 function makeLogger() {
   return { error: jest.fn(), log: jest.fn() } as any;
 }
-function makeEvictionQueue() {
-  return { enqueueEviction: jest.fn().mockResolvedValue(undefined) } as any;
+function makeEvictionOutbox() {
+  return { record: jest.fn().mockResolvedValue(undefined), kick: jest.fn() } as any;
 }
 function makeEmailQueue() {
   return { addInvitationEmail: jest.fn().mockResolvedValue(undefined) } as any;
@@ -72,7 +72,7 @@ describe('TeamsService', () => {
       makeGateway(),
       makeNotifications(),
       makeLogger(),
-      makeEvictionQueue(),
+      makeEvictionOutbox(),
       makeEmailQueue(),
     );
   });

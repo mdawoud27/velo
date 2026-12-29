@@ -17,6 +17,8 @@ import { CleanupScheduler } from './schedulers/cleanup.scheduler';
 import { ExportProcessor } from './processors';
 import { ExportQueueService } from './services';
 import { ScheduledExportScheduler } from './schedulers';
+import { RealtimeEvictionRelayScheduler } from './schedulers/realtime-eviction-relay.scheduler';
+import { EvictionOutboxService } from './services/eviction-outbox.service';
 import { CloudinaryModule } from 'src/cloudinary/cloudinary.module';
 
 @Module({
@@ -44,6 +46,7 @@ import { CloudinaryModule } from 'src/cloudinary/cloudinary.module';
     ExportQueueService,
     SideEffectClaimService,
     RealtimeEvictionQueueService,
+    EvictionOutboxService,
     EmailProcessor,
     ExportProcessor,
     RealtimeEvictionProcessor,
@@ -51,7 +54,13 @@ import { CloudinaryModule } from 'src/cloudinary/cloudinary.module';
     BillingScheduler,
     CleanupScheduler,
     ScheduledExportScheduler,
+    RealtimeEvictionRelayScheduler,
   ],
-  exports: [EmailQueueService, RealtimeEvictionQueueService, ExportQueueService],
+  exports: [
+    EmailQueueService,
+    RealtimeEvictionQueueService,
+    ExportQueueService,
+    EvictionOutboxService,
+  ],
 })
 export class QueueModule {}
