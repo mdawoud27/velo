@@ -80,13 +80,17 @@ How these rules are applied, and what remains best-effort, is in [`docs/arch-doc
 
 ### Background Jobs & Scheduling
 
-- **BullMQ Queues** - Dedicated queues for email delivery, Excel export, and realtime session eviction
-- **Scheduled Jobs** - Cron-based due-date reminders, subscription-expiry checks, recurring exports, and cleanup tasks, all on UTC schedules
+- **BullMQ Queues** - Dedicated queues for email delivery, Excel export, and realtime session eviction, each with its own attempts, exponential backoff, and bounded retention
+- **Scheduled Jobs** - Cron-based due-date reminders, subscription-expiry warnings and downgrades, recurring exports, cleanup tasks, and an every-minute eviction relay, all on UTC schedules
+- **Cron Locks** - Every scheduled job takes a Redis lock; a run that finishes holds it until the TTL ends, so a replica that reaches the same cron late cannot repeat the work, and a run that throws releases it, so the next attempt is not blocked
+- **Durable Eviction Outbox** - Removing a member writes the realtime eviction in the same transaction as the delete, and a relay enqueues it afterwards, so a Redis failure cannot leave the removed member subscribed to the room
+- **At-Most-Once Side Effects** - Emails and report uploads are claimed in PostgreSQL before they run, so a retried job or a re-run of the same scheduled work neither sends nor uploads twice
+- **Export Status After Retention** - A completed export is answered from its claim once BullMQ retention has dropped the job, so a download link outlives the queue entry that produced it
 
 ### Billing
 
 - **Stripe Integration** - Payment processing and subscription management
-- **Webhook Handling** - Secure Stripe webhook processing
+- **Webhook Handling** - `POST /api/v1/billing/webhook` verifies the Stripe signature, then claims the event id inside one PostgreSQL transaction before applying subscription state: a duplicate delivery is a no-op, activity side effects run only after the commit, and an event that matches no organization answers 500 so Stripe retries it instead of losing the change
 - **Plan Tiers** - Free, Pro, and Business plans mapped to Stripe price IDs at the organization level
 
 ### AI-Powered Features
@@ -149,7 +153,7 @@ How these rules are applied, and what remains best-effort, is in [`docs/arch-doc
 ### Background Processing
 
 - **BullMQ** - Redis-based job queue
-- **Node Schedule** - Cron-based scheduled jobs
+- **@nestjs/schedule** - Cron-based scheduled jobs through the `@Cron` decorator
 
 ### Payments
 
