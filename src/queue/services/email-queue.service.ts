@@ -1,6 +1,7 @@
 import { InjectQueue } from '@nestjs/bullmq';
 import { Injectable } from '@nestjs/common';
 import { Queue } from 'bullmq';
+import { randomUUID } from 'crypto';
 import { NotifPreferences } from 'src/notifications/types';
 import { EMAIL_JOB_OPTIONS, EMAIL_QUEUE, EmailJobType } from '../constants';
 import {
@@ -20,20 +21,38 @@ import {
 export class EmailQueueService {
   constructor(@InjectQueue(EMAIL_QUEUE) private readonly queue: Queue) {}
 
+  /**
+   * Every email enqueues under its own durable job id.
+   *
+   * The processor keys a side-effect claim by the job id (`email:<jobId>`), so the id
+   * has to identify this enqueue and nothing else. Left to BullMQ, the id is a counter
+   * kept in Redis: a Redis reset that keeps Postgres restarts that counter, and a new
+   * job then lands on an id whose claim a previous run already recorded as `DONE`.
+   * The processor reads that claim as "already sent" and the email is silently
+   * skipped. A UUID generated at enqueue time cannot be handed out twice, so the
+   * claim always belongs to the job that took it.
+   *
+   * A retry of the same job keeps the id it was queued with, so it still collapses
+   * onto the claim its first attempt took.
+   */
+  private enqueue<Payload extends object>(type: EmailJobType, payload: Payload) {
+    return this.queue.add(type, payload, { ...EMAIL_JOB_OPTIONS, jobId: randomUUID() });
+  }
+
   addWelcomeEmail(payload: WelcomeEmailPayload) {
-    return this.queue.add(EmailJobType.WELCOME, payload, EMAIL_JOB_OPTIONS);
+    return this.enqueue(EmailJobType.WELCOME, payload);
   }
 
   addVerifyEmail(payload: VerifyEmailPayload) {
-    return this.queue.add(EmailJobType.VERIFY_EMAIL, payload, EMAIL_JOB_OPTIONS);
+    return this.enqueue(EmailJobType.VERIFY_EMAIL, payload);
   }
 
   addPasswordResetEmail(payload: PasswordResetPayload) {
-    return this.queue.add(EmailJobType.PASSWORD_RESET, payload, EMAIL_JOB_OPTIONS);
+    return this.enqueue(EmailJobType.PASSWORD_RESET, payload);
   }
 
   addInvitationEmail(payload: InvitationPayload) {
-    return this.queue.add(EmailJobType.INVITATION, payload, EMAIL_JOB_OPTIONS);
+    return this.enqueue(EmailJobType.INVITATION, payload);
   }
 
   async addTaskAssignedEmail(task: AssignableTask): Promise<void> {
@@ -42,16 +61,12 @@ export class EmailQueueService {
     const prefs = task.assignee.notifPreferences as NotifPreferences | null;
     if (prefs?.emailOnTaskAssigned === false) return;
 
-    await this.queue.add(
-      EmailJobType.TASK_ASSIGNED,
-      {
-        to: task.assignee.email,
-        name: task.assignee.name,
-        taskTitle: task.title,
-        taskUrl: `${process.env.FRONTEND_URL}/tasks/${task.id}`,
-      } satisfies TaskAssignedPayload,
-      EMAIL_JOB_OPTIONS,
-    );
+    await this.enqueue(EmailJobType.TASK_ASSIGNED, {
+      to: task.assignee.email,
+      name: task.assignee.name,
+      taskTitle: task.title,
+      taskUrl: `${process.env.FRONTEND_URL}/tasks/${task.id}`,
+    } satisfies TaskAssignedPayload);
   }
 
   async addMentionEmail(
@@ -61,15 +76,11 @@ export class EmailQueueService {
     const prefs = recipient.notifPreferences as NotifPreferences | null;
     if (prefs?.emailOnMention === false) return;
 
-    await this.queue.add(
-      EmailJobType.MENTION,
-      {
-        to: recipient.email,
-        name: recipient.name,
-        ...payload,
-      } satisfies MentionPayload,
-      EMAIL_JOB_OPTIONS,
-    );
+    await this.enqueue(EmailJobType.MENTION, {
+      to: recipient.email,
+      name: recipient.name,
+      ...payload,
+    } satisfies MentionPayload);
   }
 
   async addCommentEmail(
@@ -79,15 +90,11 @@ export class EmailQueueService {
     const prefs = recipient.notifPreferences as NotifPreferences | null;
     if (prefs?.emailOnComment === false) return;
 
-    await this.queue.add(
-      EmailJobType.COMMENT,
-      {
-        to: recipient.email,
-        name: recipient.name,
-        ...payload,
-      } satisfies CommentPayload,
-      EMAIL_JOB_OPTIONS,
-    );
+    await this.enqueue(EmailJobType.COMMENT, {
+      to: recipient.email,
+      name: recipient.name,
+      ...payload,
+    } satisfies CommentPayload);
   }
 
   async addDueReminderEmail(
@@ -97,18 +104,14 @@ export class EmailQueueService {
     const prefs = recipient.notifPreferences as NotifPreferences | null;
     if (prefs?.emailOnDueReminder === false) return; // explicit opt-out only
 
-    await this.queue.add(
-      EmailJobType.DUE_REMINDER,
-      {
-        to: recipient.email,
-        name: recipient.name,
-        ...payload,
-      } satisfies DueReminderPayload,
-      EMAIL_JOB_OPTIONS,
-    );
+    await this.enqueue(EmailJobType.DUE_REMINDER, {
+      to: recipient.email,
+      name: recipient.name,
+      ...payload,
+    } satisfies DueReminderPayload);
   }
 
   addSubscriptionExpiryWarning(payload: SubscriptionExpiryWarningPayload) {
-    return this.queue.add(EmailJobType.SUBSCRIPTION_EXPIRY_WARNING, payload, EMAIL_JOB_OPTIONS);
+    return this.enqueue(EmailJobType.SUBSCRIPTION_EXPIRY_WARNING, payload);
   }
 }

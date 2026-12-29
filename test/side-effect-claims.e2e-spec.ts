@@ -410,6 +410,29 @@ describe('Queued side effects (e2e)', () => {
     expect(mail.sendDueReminderEmail).toHaveBeenCalledTimes(2);
   });
 
+  it('sends an email whose id differs from a claim an earlier id left behind', async () => {
+    const mail = { sendWelcomeEmail: jest.fn().mockResolvedValue(undefined) };
+    const processor = new EmailProcessor(mail as any, logger(), claims);
+
+    // A previous run recorded `email:1` as done. BullMQ numbers jobs from a counter kept
+    // in Redis, so a Redis reset that keeps Postgres used to hand that id out again and
+    // the new email was skipped as already sent.
+    const { acquired, token } = await claims.acquire(['email:1']);
+    await claims.complete(acquired, token);
+
+    await processor.process({
+      id: '9f6b1c2a-4d3e-4a7b-8c5d-0e1f2a3b4c5d',
+      name: EmailJobType.WELCOME,
+      data: { to: 'new@acme.com', name: 'New' },
+    } as any);
+
+    expect(mail.sendWelcomeEmail).toHaveBeenCalledTimes(1);
+
+    // The old claim belongs to the old id, so it is neither reused nor rewritten.
+    const previous = await prisma.sideEffectClaim.findUnique({ where: { key: 'email:1' } });
+    expect(previous?.state).toBe('DONE');
+  });
+
   it('releases the claims when the preparation fails before the upload and the retry redoes it', async () => {
     const cloudinary = {
       uploadBuffer: jest.fn().mockResolvedValue({ secureUrl: 'https://cdn.example.com/r.xlsx' }),

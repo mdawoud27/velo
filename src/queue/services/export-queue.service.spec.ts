@@ -5,6 +5,11 @@ import { ForbiddenException } from '@nestjs/common';
 import { ResourceNotFoundException } from 'src/common/exceptions';
 import { makeClaimLogger, makeClaimPrisma } from '../../../test/support/side-effect-claim.fake';
 
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+/** A scheduled report enqueues under its own job id, so the options carry one. */
+const reportOptions = () => ({ ...EXPORT_JOB_OPTIONS, jobId: expect.any(String) });
+
 function makeQueue() {
   return {
     add: jest.fn().mockResolvedValue({ id: 'job-1' }),
@@ -59,7 +64,7 @@ describe('ExportQueueService', () => {
       expect(queue.add).toHaveBeenCalledWith(
         ExportJobType.WEEKLY_TASKS_REPORT,
         data,
-        EXPORT_JOB_OPTIONS,
+        reportOptions(),
       );
     });
   });
@@ -71,7 +76,7 @@ describe('ExportQueueService', () => {
       expect(queue.add).toHaveBeenCalledWith(
         ExportJobType.BIWEEKLY_PROJECTS_REPORT,
         data,
-        EXPORT_JOB_OPTIONS,
+        reportOptions(),
       );
     });
   });
@@ -83,8 +88,38 @@ describe('ExportQueueService', () => {
       expect(queue.add).toHaveBeenCalledWith(
         ExportJobType.MONTHLY_ORG_REPORT,
         data,
-        EXPORT_JOB_OPTIONS,
+        reportOptions(),
       );
+    });
+  });
+
+  describe('scheduled report job ids', () => {
+    const data = { orgId: 'o-1', ownerEmail: 'e@x.com', ownerName: 'A', orgName: 'Org' };
+
+    it('gives each scheduler run of a report its own job id', async () => {
+      await service.addWeeklyTasksReport(data);
+      await service.addWeeklyTasksReport(data);
+
+      const first = queue.add.mock.calls[0][2].jobId as string;
+      const second = queue.add.mock.calls[1][2].jobId as string;
+
+      expect(first).toMatch(UUID_V4);
+      expect(second).toMatch(UUID_V4);
+      // The period key still dedupes a re-run; the job id only has to belong to this
+      // enqueue, so a Redis counter restart cannot hand it to a claim that is already done.
+      expect(second).not.toBe(first);
+    });
+
+    it('sets an id on every scheduled report it enqueues', async () => {
+      await service.addWeeklyTasksReport(data);
+      await service.addBiweeklyProjectsReport(data);
+      await service.addMonthlyOrgReport(data);
+
+      const ids = queue.add.mock.calls.map((call: any[]) => call[2].jobId as string);
+
+      expect(ids).toHaveLength(3);
+      ids.forEach((id) => expect(id).toMatch(UUID_V4));
+      expect(new Set(ids).size).toBe(3);
     });
   });
 

@@ -1,7 +1,7 @@
 import { InjectQueue } from '@nestjs/bullmq';
 import { ForbiddenException, Injectable } from '@nestjs/common';
 import { SideEffectClaimState } from '@prisma/client';
-import { Job, Queue } from 'bullmq';
+import { Job, JobsOptions, Queue } from 'bullmq';
 import { randomUUID } from 'crypto';
 
 import { ResourceNotFoundException } from 'src/common/exceptions';
@@ -16,6 +16,20 @@ import {
 } from '../interfaces';
 import { SideEffectClaimService } from './side-effect-claim.service';
 import { claimUncertainMessage, exportClaimKey } from '../utils/claim-errors';
+
+/**
+ * Options for a scheduled report, with a job id of its own.
+ *
+ * The processor keys the report's claim by the job id (`report:<jobId>`) as well as by
+ * the report's period, so the job id has to belong to this enqueue alone. Left to
+ * BullMQ, the id is a counter kept in Redis: a Redis reset that keeps Postgres restarts
+ * it, and a new report would land on an id whose claim a previous run already recorded
+ * as `DONE` and be skipped without sending. A re-run of the same period is still held
+ * back by the period key, so the report is not sent twice.
+ */
+function scheduledReportOptions(): JobsOptions {
+  return { ...EXPORT_JOB_OPTIONS, jobId: randomUUID() };
+}
 
 @Injectable()
 export class ExportQueueService {
@@ -49,15 +63,15 @@ export class ExportQueueService {
 
   // Scheduled report jobs (called by schedulers)
   async addWeeklyTasksReport(data: WeeklyTasksReportJobData): Promise<void> {
-    await this.queue.add(ExportJobType.WEEKLY_TASKS_REPORT, data, EXPORT_JOB_OPTIONS);
+    await this.queue.add(ExportJobType.WEEKLY_TASKS_REPORT, data, scheduledReportOptions());
   }
 
   async addBiweeklyProjectsReport(data: BiweeklyProjectsReportJobData): Promise<void> {
-    await this.queue.add(ExportJobType.BIWEEKLY_PROJECTS_REPORT, data, EXPORT_JOB_OPTIONS);
+    await this.queue.add(ExportJobType.BIWEEKLY_PROJECTS_REPORT, data, scheduledReportOptions());
   }
 
   async addMonthlyOrgReport(data: MonthlyOrgReportJobData): Promise<void> {
-    await this.queue.add(ExportJobType.MONTHLY_ORG_REPORT, data, EXPORT_JOB_OPTIONS);
+    await this.queue.add(ExportJobType.MONTHLY_ORG_REPORT, data, scheduledReportOptions());
   }
 
   // Status polling
