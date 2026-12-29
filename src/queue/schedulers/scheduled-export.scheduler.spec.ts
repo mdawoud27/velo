@@ -70,7 +70,11 @@ describe('ScheduledExportScheduler', () => {
 
       expect(exportQueue.addWeeklyTasksReport).toHaveBeenCalledTimes(2);
       expect(exportQueue.addWeeklyTasksReport).toHaveBeenCalledWith(
-        expect.objectContaining({ orgId: 'org-1', ownerEmail: 'owner@acme.com' }),
+        expect.objectContaining({
+          orgId: 'org-1',
+          ownerEmail: 'owner@acme.com',
+          period: expect.stringMatching(/^weekly-\d{4}-\d{2}-\d{2}$/),
+        }),
       );
     });
 

@@ -1,7 +1,14 @@
 import { ExportQueueService } from './export-queue.service';
+import { SideEffectClaimService } from './side-effect-claim.service';
 import { ExportJobType, EXPORT_JOB_OPTIONS } from '../constants/constants';
 import { ForbiddenException } from '@nestjs/common';
 import { ResourceNotFoundException } from 'src/common/exceptions';
+import { makeClaimLogger, makeClaimPrisma } from '../../../test/support/side-effect-claim.fake';
+
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+/** A scheduled report enqueues under its own job id, so the options carry one. */
+const reportOptions = () => ({ ...EXPORT_JOB_OPTIONS, jobId: expect.any(String) });
 
 function makeQueue() {
   return {
@@ -13,22 +20,40 @@ function makeQueue() {
 describe('ExportQueueService', () => {
   let service: ExportQueueService;
   let queue: ReturnType<typeof makeQueue>;
+  let claims: SideEffectClaimService;
+  let claimsPrisma: ReturnType<typeof makeClaimPrisma>;
 
   beforeEach(() => {
     queue = makeQueue();
-    service = new ExportQueueService(queue);
+    claimsPrisma = makeClaimPrisma();
+    claims = new SideEffectClaimService(claimsPrisma, makeClaimLogger());
+    service = new ExportQueueService(queue, claims);
   });
 
   describe('addProjectExportJob', () => {
-    it('enqueues with a deterministic jobId', async () => {
-      const data = { projectId: 'p-1', requesterId: 'u-1', orgId: 'o-1' };
+    const data = { projectId: 'p-1', requesterId: 'u-1', orgId: 'o-1' };
+
+    it('gives every new request its own job id', async () => {
+      await service.addProjectExportJob(data);
       await service.addProjectExportJob(data);
 
-      expect(queue.add).toHaveBeenCalledWith(
-        ExportJobType.PROJECT_TASKS,
-        data,
-        expect.objectContaining({ jobId: 'project-export-p-1-u-1' }),
-      );
+      const first = queue.add.mock.calls[0][2].jobId as string;
+      const second = queue.add.mock.calls[1][2].jobId as string;
+
+      expect(first).toMatch(/^project-export-p-1-u-1-.+/);
+      expect(second).toMatch(/^project-export-p-1-u-1-.+/);
+      // A new request is a new job, so it re-reads the tasks instead of reusing a
+      // claim and workbook left by an earlier, already evicted job.
+      expect(second).not.toBe(first);
+    });
+
+    it('records the request discriminator in the payload', async () => {
+      await service.addProjectExportJob(data);
+
+      const [name, payload, options] = queue.add.mock.calls[0];
+      expect(name).toBe(ExportJobType.PROJECT_TASKS);
+      expect(payload).toEqual({ ...data, requestId: expect.any(String) });
+      expect(options.jobId).toContain(payload.requestId);
     });
   });
 
@@ -39,7 +64,7 @@ describe('ExportQueueService', () => {
       expect(queue.add).toHaveBeenCalledWith(
         ExportJobType.WEEKLY_TASKS_REPORT,
         data,
-        EXPORT_JOB_OPTIONS,
+        reportOptions(),
       );
     });
   });
@@ -51,7 +76,7 @@ describe('ExportQueueService', () => {
       expect(queue.add).toHaveBeenCalledWith(
         ExportJobType.BIWEEKLY_PROJECTS_REPORT,
         data,
-        EXPORT_JOB_OPTIONS,
+        reportOptions(),
       );
     });
   });
@@ -63,8 +88,38 @@ describe('ExportQueueService', () => {
       expect(queue.add).toHaveBeenCalledWith(
         ExportJobType.MONTHLY_ORG_REPORT,
         data,
-        EXPORT_JOB_OPTIONS,
+        reportOptions(),
       );
+    });
+  });
+
+  describe('scheduled report job ids', () => {
+    const data = { orgId: 'o-1', ownerEmail: 'e@x.com', ownerName: 'A', orgName: 'Org' };
+
+    it('gives each scheduler run of a report its own job id', async () => {
+      await service.addWeeklyTasksReport(data);
+      await service.addWeeklyTasksReport(data);
+
+      const first = queue.add.mock.calls[0][2].jobId as string;
+      const second = queue.add.mock.calls[1][2].jobId as string;
+
+      expect(first).toMatch(UUID_V4);
+      expect(second).toMatch(UUID_V4);
+      // The period key still dedupes a re-run; the job id only has to belong to this
+      // enqueue, so a Redis counter restart cannot hand it to a claim that is already done.
+      expect(second).not.toBe(first);
+    });
+
+    it('sets an id on every scheduled report it enqueues', async () => {
+      await service.addWeeklyTasksReport(data);
+      await service.addBiweeklyProjectsReport(data);
+      await service.addMonthlyOrgReport(data);
+
+      const ids = queue.add.mock.calls.map((call: any[]) => call[2].jobId as string);
+
+      expect(ids).toHaveLength(3);
+      ids.forEach((id) => expect(id).toMatch(UUID_V4));
+      expect(new Set(ids).size).toBe(3);
     });
   });
 
@@ -129,6 +184,48 @@ describe('ExportQueueService', () => {
 
       expect(result.failedReason).toBe('Upload timeout');
       expect(result.downloadUrl).toBeNull();
+    });
+
+    it('reports an attempt whose effect may have landed as failed, not completed', async () => {
+      // The queue still holds the job as completed, but the claim says the upload may
+      // have landed without a recorded URL.
+      queue.getJob.mockResolvedValueOnce({
+        data: { projectId: 'p-1', requesterId: 'u-1' },
+        getState: jest.fn().mockResolvedValue('completed'),
+        returnvalue: null,
+        progress: 100,
+      });
+      const { acquired, token } = await claims.acquire(['report:job-1']);
+      const error = Object.assign(new Error('socket closed'), { code: 'ETIMEDOUT' });
+      await expect(claims.fail(acquired, token, error)).rejects.toBe(error);
+
+      const result = await service.getJobStatus('job-1', 'p-1', 'u-1');
+
+      expect(result.status).toBe('failed');
+      expect(result.downloadUrl).toBeNull();
+      expect(result.filename).toBeNull();
+      expect(result.rowCount).toBeNull();
+      expect(result.failedReason).toMatch(/may have completed side effect report:job-1/);
+    });
+
+    it('reports a completed job whose claim is done with its recorded result', async () => {
+      queue.getJob.mockResolvedValueOnce({
+        data: { projectId: 'p-1', requesterId: 'u-1' },
+        getState: jest.fn().mockResolvedValue('completed'),
+        returnvalue: { downloadUrl: 'https://dl.url', filename: 'f.xlsx', rowCount: 10 },
+        progress: 100,
+      });
+      const { acquired, token } = await claims.acquire(['report:job-1']);
+      await claims.complete(acquired, token, {
+        downloadUrl: 'https://dl.url',
+        filename: 'f.xlsx',
+        rowCount: 10,
+      });
+
+      const result = await service.getJobStatus('job-1', 'p-1', 'u-1');
+
+      expect(result.status).toBe('completed');
+      expect(result.downloadUrl).toBe('https://dl.url');
     });
   });
 });

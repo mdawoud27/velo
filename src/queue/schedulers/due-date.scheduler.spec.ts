@@ -51,7 +51,11 @@ describe('DueDateScheduler', () => {
 
     expect(emailQueue.addDueReminderEmail).toHaveBeenCalledWith(
       task.assignee,
-      expect.objectContaining({ taskTitle: 'Finish report' }),
+      expect.objectContaining({
+        taskTitle: 'Finish report',
+        taskId: 't-1',
+        dueDateKey: task.dueDate.toISOString().slice(0, 10),
+      }),
     );
   });
 });

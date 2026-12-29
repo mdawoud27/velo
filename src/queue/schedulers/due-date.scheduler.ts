@@ -71,6 +71,10 @@ export class DueDateScheduler {
               day: 'numeric',
             }),
             taskUrl: `${process.env.FRONTEND_URL}/tasks/${task.id}`,
+            // Business key: one reminder per task per due date, even if a later
+            // scheduler run enqueues a brand new job for the same task.
+            taskId: task.id,
+            dueDateKey: task.dueDate!.toISOString().slice(0, 10),
           });
           sent++;
         } catch {

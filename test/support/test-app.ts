@@ -82,10 +82,10 @@ export async function createTestApp(
     })
     .overrideProvider(ExportQueueService)
     .useValue({
-      addProjectTaskExportJob: jest.fn().mockResolvedValue({ id: 'mock-job-id' }),
-      addWeeklyTasksReportJob: jest.fn().mockResolvedValue({ id: 'mock-job-id' }),
-      addBiweeklyProjectsReportJob: jest.fn().mockResolvedValue({ id: 'mock-job-id' }),
-      addMonthlyOrgReportJob: jest.fn().mockResolvedValue({ id: 'mock-job-id' }),
+      addProjectExportJob: jest.fn().mockResolvedValue({ id: 'mock-job-id' }),
+      addWeeklyTasksReport: jest.fn().mockResolvedValue({ id: 'mock-job-id' }),
+      addBiweeklyProjectsReport: jest.fn().mockResolvedValue({ id: 'mock-job-id' }),
+      addMonthlyOrgReport: jest.fn().mockResolvedValue({ id: 'mock-job-id' }),
     })
     .overrideProvider(RealtimeEvictionQueueService)
     .useValue({

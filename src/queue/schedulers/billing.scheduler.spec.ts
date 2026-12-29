@@ -65,6 +65,7 @@ describe('BillingScheduler', () => {
         email: 'owner@acme.com',
         orgName: 'Acme',
         expiresAt,
+        orgId: 'org-1',
       });
     });
 

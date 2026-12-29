@@ -40,7 +40,7 @@ export class CloudinaryService {
     const payload = await this.readJson(response);
 
     if (!response.ok) {
-      throw new BadGatewayException(this.providerErrorMessage('Cloudinary upload failed', payload));
+      throw this.providerFailure('Cloudinary upload failed', payload, response.status);
     }
 
     return this.toUploadResult(payload);
@@ -132,9 +132,7 @@ export class CloudinaryService {
     const payload = await this.readJson(response);
 
     if (!response.ok) {
-      throw new BadGatewayException(
-        this.providerErrorMessage('Cloudinary buffer upload failed', payload),
-      );
+      throw this.providerFailure('Cloudinary buffer upload failed', payload, response.status);
     }
 
     return this.toUploadResult(payload); // returns { publicId, secureUrl, resourceType }
@@ -227,6 +225,19 @@ export class CloudinaryService {
 
     const response = payload as CloudinaryDestroyResponse;
     return typeof response.result === 'string' ? response.result : 'invalid response';
+  }
+
+  /**
+   * Keeps Cloudinary's own HTTP status on the exception (`providerStatus`) so the
+   * queue failure classification can tell a permanent 4xx from a retryable 5xx.
+   */
+  private providerFailure(
+    prefix: string,
+    payload: unknown,
+    providerStatus: number,
+  ): BadGatewayException {
+    const error = new BadGatewayException(this.providerErrorMessage(prefix, payload));
+    return Object.assign(error, { providerStatus });
   }
 
   private providerErrorMessage(prefix: string, payload: unknown): string {

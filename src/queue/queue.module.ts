@@ -5,6 +5,7 @@ import { Redis } from 'ioredis';
 import type { ConnectionOptions } from 'bullmq';
 import { EMAIL_QUEUE, EXPORT_QUEUE, REALTIME_EVICTION_QUEUE } from './constants';
 import { EmailQueueService } from './services/email-queue.service';
+import { SideEffectClaimService } from './services/side-effect-claim.service';
 import { EmailProcessor } from './processors/email.processor';
 import { RealtimeEvictionQueueService } from './services/realtime-eviction-queue.service';
 import { RealtimeEvictionProcessor } from './processors/realtime-eviction.processor';
@@ -41,6 +42,7 @@ import { CloudinaryModule } from 'src/cloudinary/cloudinary.module';
   providers: [
     EmailQueueService,
     ExportQueueService,
+    SideEffectClaimService,
     RealtimeEvictionQueueService,
     EmailProcessor,
     ExportProcessor,
