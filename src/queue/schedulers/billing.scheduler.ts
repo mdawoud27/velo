@@ -90,8 +90,7 @@ export class BillingScheduler {
         err instanceof Error ? err : undefined,
         BillingScheduler.name,
       );
-    } finally {
-      await this.redis.releaseCronLock(WARN_LOCK_KEY, lockToken);
+      await this.releaseFailedRun(WARN_LOCK_KEY, lockToken);
     }
   }
 
@@ -121,8 +120,24 @@ export class BillingScheduler {
         err instanceof Error ? err : undefined,
         BillingScheduler.name,
       );
-    } finally {
-      await this.redis.releaseCronLock(DOWNGRADE_LOCK_KEY, lockToken);
+      await this.releaseFailedRun(DOWNGRADE_LOCK_KEY, lockToken);
+    }
+  }
+
+  /**
+   * Gives the lock back only when the run produced nothing. A successful run keeps it
+   * until its TTL runs out: the work is already done or queued, and a replica that
+   * reaches the cron late must not repeat it.
+   */
+  private async releaseFailedRun(key: string, token: string): Promise<void> {
+    try {
+      await this.redis.releaseCronLock(key, token);
+    } catch (err: unknown) {
+      // The TTL is the fallback, so a failed release must not fail the handler.
+      this.logger.warn(
+        `Could not release cron lock ${key}: ${err instanceof Error ? err.message : String(err)}; it will expire with its TTL`,
+        BillingScheduler.name,
+      );
     }
   }
 }
