@@ -144,7 +144,17 @@ export class ExportQueueService {
     const claim = await this.claims.lookup(claimKey);
     if (!claim) throw new ResourceNotFoundException('Export job', jobId);
 
+    // The queue no longer holds the job, so the row is the only record of whose request
+    // this is. A claim taken before the identity was recorded cannot be tied to the
+    // caller, and is reported as missing instead of answered.
     if (claim.state === SideEffectClaimState.UNCERTAIN) {
+      if (!claim.projectId || claim.projectId !== projectId) {
+        throw new ResourceNotFoundException('Export job', jobId);
+      }
+      if (claim.requesterId !== requesterId) {
+        throw new ForbiddenException('You do not have access to this export job');
+      }
+
       return {
         jobId,
         status: 'failed',

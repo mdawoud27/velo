@@ -472,7 +472,14 @@ export class ExportProcessor extends WorkerHost {
     produce: (markDispatched: MarkDispatched) => Promise<ExportJobResult>,
     context?: ExportClaimContext,
   ): Promise<ExportJobResult> {
-    const acquisition = await this.claims.acquire(keys);
+    // The job carries the request identity, and retention drops the job, so the claim
+    // records it as well: once the job is gone the status endpoint can only authorize a
+    // poll from the row.
+    const acquisition = await this.claims.acquire(keys, {
+      identity: context
+        ? { projectId: context.projectId, requesterId: context.requesterId }
+        : undefined,
+    });
 
     if (acquisition.outcome === 'done') {
       this.logger.debug(`Export skipped: side effect ${keys.join(', ')} is already performed`);

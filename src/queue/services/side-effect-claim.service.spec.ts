@@ -299,4 +299,37 @@ describe('SideEffectClaimService', () => {
     });
     await expect(service.lookup('report:missing')).resolves.toBeNull();
   });
+
+  it('records the request identity on the row it takes', async () => {
+    await service.acquire(['report:1'], {
+      now: NOW,
+      leaseMs: LEASE_MS,
+      identity: { projectId: 'p-1', requesterId: 'u-1' },
+    });
+
+    await expect(service.lookup('report:1')).resolves.toMatchObject({
+      projectId: 'p-1',
+      requesterId: 'u-1',
+    });
+  });
+
+  it('takes the identity of the run that takes a released row over', async () => {
+    const first = await service.acquire(['report:1'], {
+      now: NOW,
+      leaseMs: LEASE_MS,
+      identity: { projectId: 'p-1', requesterId: 'u-1' },
+    });
+    await service.release(first.acquired, first.token);
+
+    await service.acquire(['report:1'], {
+      now: NOW,
+      leaseMs: LEASE_MS,
+      identity: { projectId: 'p-2', requesterId: 'u-2' },
+    });
+
+    await expect(service.lookup('report:1')).resolves.toMatchObject({
+      projectId: 'p-2',
+      requesterId: 'u-2',
+    });
+  });
 });

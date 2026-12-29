@@ -172,4 +172,59 @@ describe('ScheduledExportScheduler', () => {
       );
     });
   });
+
+  // ---------- cron lock ownership ----------
+
+  describe('cron lock', () => {
+    it('keeps the lock after a successful run so a late replica cannot queue the same reports', async () => {
+      prisma.organization.findMany.mockResolvedValue([
+        fakeOrgRow('o-1', 'Acme', 'owner@acme.test', 'Owner'),
+      ]);
+
+      await scheduler.scheduleWeeklyTasksReports();
+
+      expect(exportQueue.addWeeklyTasksReport).toHaveBeenCalledTimes(1);
+      expect(redis.releaseCronLock).not.toHaveBeenCalled();
+    });
+
+    it('gives the lock back when the run itself fails', async () => {
+      prisma.organization.findMany.mockRejectedValue(new Error('db down'));
+
+      await scheduler.scheduleWeeklyTasksReports();
+
+      expect(logger.error).toHaveBeenCalled();
+      expect(redis.releaseCronLock).toHaveBeenCalledWith('weekly-tasks-reports', 'lock-token');
+    });
+
+    it('keeps the lock when one organisation fails but the run finishes', async () => {
+      prisma.organization.findMany.mockResolvedValue([
+        fakeOrgRow('o-1', 'Acme', 'owner@acme.test', 'Owner'),
+        fakeOrgRow('o-2', 'Beta', 'owner@beta.test', 'Owner'),
+      ]);
+      exportQueue.addWeeklyTasksReport.mockRejectedValueOnce(new Error('queue down'));
+
+      await scheduler.scheduleWeeklyTasksReports();
+
+      expect(exportQueue.addWeeklyTasksReport).toHaveBeenCalledTimes(2);
+      expect(redis.releaseCronLock).not.toHaveBeenCalled();
+    });
+
+    it('gives the bi-weekly and monthly locks back on their own failures', async () => {
+      prisma.organization.findMany.mockRejectedValue(new Error('db down'));
+
+      await scheduler.scheduleBiweeklyProjectsReports();
+      await scheduler.scheduleMonthlyOrgReports();
+
+      expect(redis.releaseCronLock).toHaveBeenCalledWith('biweekly-projects-reports', 'lock-token');
+      expect(redis.releaseCronLock).toHaveBeenCalledWith('monthly-org-reports', 'lock-token');
+    });
+
+    it('does not fail the handler when the release itself throws', async () => {
+      prisma.organization.findMany.mockRejectedValue(new Error('db down'));
+      redis.releaseCronLock.mockRejectedValue(new Error('redis down'));
+
+      await expect(scheduler.scheduleWeeklyTasksReports()).resolves.toBeUndefined();
+      expect(logger.warn).toHaveBeenCalled();
+    });
+  });
 });

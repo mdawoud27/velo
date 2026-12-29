@@ -132,6 +132,22 @@ describe('ExportProcessor', () => {
       expect(cloudinary.uploadBuffer).toHaveBeenCalledTimes(1);
       expect(replay.downloadUrl).toBe(first.downloadUrl);
     });
+
+    it('records the request identity on the claim, so a poll can be authorized later', async () => {
+      const job = makeJob(ExportJobType.PROJECT_TASKS, {
+        projectId: 'p-1',
+        requesterId: 'u-1',
+        orgId: 'o-1',
+        requestId: 'req-1',
+      });
+
+      await processor.process(job);
+
+      expect(claimsPrisma.rows.get('report:job-1')).toMatchObject({
+        projectId: 'p-1',
+        requesterId: 'u-1',
+      });
+    });
   });
 
   describe('process - WEEKLY_TASKS_REPORT', () => {
@@ -150,6 +166,17 @@ describe('ExportProcessor', () => {
         expect.objectContaining({ to: 'o@a.com', reportType: 'Weekly Tasks Report' }),
       );
       expect(result).toHaveProperty('downloadUrl');
+    });
+
+    it('records no project identity for a scheduled report', async () => {
+      const job = makeJob(ExportJobType.WEEKLY_TASKS_REPORT, weeklyData);
+
+      await processor.process(job);
+
+      expect(claimsPrisma.rows.get('report:job-1')).toMatchObject({
+        projectId: null,
+        requesterId: null,
+      });
     });
 
     it('skips upload+email when the claim is already taken and returns the recorded result', async () => {

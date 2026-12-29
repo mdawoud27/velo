@@ -409,6 +409,11 @@ model SideEffectClaim {
   /// that carries it is never taken over: the call may have reached the provider.
   dispatchedAt DateTime?
   result       String?
+  /// The request the claimed effect belongs to, recorded when the claim is taken. Queue
+  /// retention drops the job that carries the same identity, so a status poll after that
+  /// point can only be authorized from this row.
+  projectId    String?
+  requesterId  String?
   createdAt   DateTime            @default(now())
 
   @@index([createdAt])
