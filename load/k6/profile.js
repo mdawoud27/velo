@@ -57,8 +57,10 @@ if (SCENARIO === 'all' || SCENARIO === 'export') scenarios.export = scenario(RAT
  *
  * `dropped_iterations` is the one that catches a run which could not keep up: a
  * constant-arrival-rate executor drops iterations when it runs out of VUs instead of
- * failing, so without it a saturated run passes on the HTTP metrics alone. `checks`
- * catches a 200 whose body is wrong. Failure and latency are per endpoint, so a
+ * failing, so without it a saturated run passes on the HTTP metrics alone. `checks` is
+ * zero-tolerance (`rate==1`): one 200 with a wrong body fails the run, which is what
+ * load/README.md and docs/load-baseline.md say it does. Failure and latency are per
+ * endpoint, so a
  * low-volume endpoint cannot hide inside the mixed rate: export is 30 of 570
  * scheduled requests, where five failures is 17% of that endpoint and under 1% overall.
  */
@@ -71,7 +73,7 @@ const ENDPOINTS = {
 
 const thresholds = {
   dropped_iterations: ['count==0'],
-  checks: ['rate>0.99'],
+  checks: ['rate==1'],
 };
 
 for (const [key, { tag, p95 }] of Object.entries(ENDPOINTS)) {
