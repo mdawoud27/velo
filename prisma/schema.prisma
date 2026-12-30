@@ -190,7 +190,10 @@ model Task {
   watchers    TaskWatcher[]
   attachments Attachment[]
 
-  @@index([projectId])
+  // Serves the project task list: equality on projectId and status, the soft-delete
+  // filter, then the createdAt order the list is paged in. Also serves every query
+  // that filters on projectId alone, which is why there is no separate projectId index.
+  @@index([projectId, status, deletedAt, createdAt(sort: Desc)])
   @@index([assigneeId])
   @@index([creatorId])
   @@index([status])
@@ -261,7 +264,11 @@ model ActivityLog {
 
   @@index([entityId, entityType])
   @@index([actorId])
-  @@index([projectId])
+  // The activity list is always filtered by orgId and paged in createdAt order.
+  @@index([orgId, createdAt(sort: Desc)])
+  // The project-scoped variant of the same list; it also serves the projectId
+  // filter on its own, so no separate projectId index is kept.
+  @@index([orgId, projectId, createdAt(sort: Desc)])
 }
 
 model Notification {

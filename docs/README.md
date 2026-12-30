@@ -10,6 +10,7 @@
 | [`schema-docs.md`](./schema-docs.md) | Full Prisma schema, every model with annotated fields, enums, index strategy, Redis key patterns, and migration commands                                                 |
 | [`api-docs.md`](./api-docs.md)       | REST API reference, all endpoints grouped by module with request/response shapes, auth requirements, error codes, and rate limits                                        |
 | [`arch-docs.md`](./arch-docs.md)     | Runtime architecture, request-path and tenant-boundary diagrams, the room model, the adapter, tenant, claim, outbox and cron lock decisions, and the verified baseline   |
+| [`query-plans.md`](./query-plans.md) | The query shapes the list endpoints send, what they cost at a documented data volume, the indexes that evidence justified, and the ones it did not |
 
 ## System Overview
 
