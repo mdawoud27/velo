@@ -1,15 +1,38 @@
 import { DelayedError, UnrecoverableError } from 'bullmq';
+import { EventEmitter } from 'node:events';
+import { access, writeFile } from 'node:fs/promises';
 import { ExportProcessor } from './export.processor';
 import { ExportJobType } from '../constants/constants';
 import { SideEffectClaimService } from '../services/side-effect-claim.service';
 import { makeClaimLogger, makeClaimPrisma } from '../../../test/support/side-effect-claim.fake';
 
-// We mock the heavy utils so the processor tests stay unit-level
+// The temp file is not a real stream in these tests, so waiting for its finish event
+// is stubbed; the streaming behaviour itself is covered by excel.stream.spec.ts.
+jest.mock('node:stream/promises', () => ({ finished: jest.fn().mockResolvedValue(undefined) }));
+
+// The sheet builders are mocked so the tests stay unit-level; the batching and the
+// row limit are the code under test, so they run for real.
 jest.mock('../utils', () => ({
+  ...jest.requireActual('../utils'),
   buildTasksSheet: jest.fn(),
   addSummarySheet: jest.fn(),
   sanitizeFilename: jest.fn((s: string) => s.replace(/\s+/g, '-')),
   workbookToBuffer: jest.fn().mockResolvedValue(Buffer.from('fake')),
+  createStreamingWorkbook: jest.fn(() => ({
+    workbook: { commit: jest.fn().mockResolvedValue(undefined) },
+    stream: { destroy: jest.fn() },
+    // Never settles: the file side of the writer is not what these tests exercise.
+    failure: new Promise<never>(() => undefined),
+  })),
+  exportTempPath: jest.fn(() => '/tmp/velo-export-spec.xlsx'),
+  streamSummarySheet: jest.fn(),
+  streamTasksSheet: jest.fn(
+    async (_workbook: unknown, _name: string, batches: AsyncIterable<unknown[]>) => {
+      let rows = 0;
+      for await (const batch of batches) rows += batch.length;
+      return rows;
+    },
+  ),
 }));
 
 jest.mock('exceljs', () => {
@@ -46,7 +69,10 @@ function makePrisma() {
       findMany: jest.fn().mockResolvedValue([]),
       count: jest.fn().mockResolvedValue(0),
     },
-    orgMember: { findMany: jest.fn().mockResolvedValue([]) },
+    orgMember: {
+      findMany: jest.fn().mockResolvedValue([]),
+      count: jest.fn().mockResolvedValue(0),
+    },
     $transaction: jest.fn().mockImplementation((args: any[]) => Promise.all(args)),
   } as any;
 }
@@ -54,6 +80,7 @@ function makePrisma() {
 function makeCloudinary() {
   return {
     uploadBuffer: jest.fn().mockResolvedValue({ secureUrl: 'https://cdn.example.com/file.xlsx' }),
+    uploadFile: jest.fn().mockResolvedValue({ secureUrl: 'https://cdn.example.com/file.xlsx' }),
   } as any;
 }
 
@@ -112,7 +139,7 @@ describe('ExportProcessor', () => {
       expect(prisma.task.findMany).toHaveBeenCalledWith(
         expect.objectContaining({ where: expect.objectContaining({ projectId: 'p-1' }) }),
       );
-      expect(cloudinary.uploadBuffer).toHaveBeenCalled();
+      expect(cloudinary.uploadFile).toHaveBeenCalled();
       expect(result).toHaveProperty('downloadUrl');
       expect(result).toHaveProperty('filename');
       expect(result.rowCount).toBe(0);
@@ -129,7 +156,7 @@ describe('ExportProcessor', () => {
       const first = await processor.process(job);
       const replay = await processor.process(job);
 
-      expect(cloudinary.uploadBuffer).toHaveBeenCalledTimes(1);
+      expect(cloudinary.uploadFile).toHaveBeenCalledTimes(1);
       expect(replay.downloadUrl).toBe(first.downloadUrl);
     });
 
@@ -161,7 +188,7 @@ describe('ExportProcessor', () => {
 
       const result = await processor.process(job);
 
-      expect(cloudinary.uploadBuffer).toHaveBeenCalled();
+      expect(cloudinary.uploadFile).toHaveBeenCalled();
       expect(mailer.sendReportEmail).toHaveBeenCalledWith(
         expect.objectContaining({ to: 'o@a.com', reportType: 'Weekly Tasks Report' }),
       );
@@ -191,7 +218,7 @@ describe('ExportProcessor', () => {
 
       const result = await processor.process(job);
 
-      expect(cloudinary.uploadBuffer).not.toHaveBeenCalled();
+      expect(cloudinary.uploadFile).not.toHaveBeenCalled();
       expect(mailer.sendReportEmail).not.toHaveBeenCalled();
       expect(result.downloadUrl).toBe('https://cached.url');
     });
@@ -211,7 +238,7 @@ describe('ExportProcessor', () => {
         processor.process(makeJob(ExportJobType.WEEKLY_TASKS_REPORT, weeklyData)),
       ).rejects.toThrow(/A previous attempt may have completed side effect report:job-1/);
 
-      expect(cloudinary.uploadBuffer).toHaveBeenCalledTimes(1);
+      expect(cloudinary.uploadFile).toHaveBeenCalledTimes(1);
       expect(mailer.sendReportEmail).toHaveBeenCalledTimes(1);
       expect(claimsPrisma.rows.get('report:job-1')?.state).toBe('UNCERTAIN');
     });
@@ -233,7 +260,7 @@ describe('ExportProcessor', () => {
         expect.stringMatching(/is still owned by another worker/),
       );
 
-      expect(cloudinary.uploadBuffer).not.toHaveBeenCalled();
+      expect(cloudinary.uploadFile).not.toHaveBeenCalled();
       expect(mailer.sendReportEmail).not.toHaveBeenCalled();
       // This job's own claim is given back, so a later attempt is not blocked by it.
       expect(claimsPrisma.rows.get('report:job-1')?.state).toBe('RELEASED');
@@ -241,7 +268,7 @@ describe('ExportProcessor', () => {
     });
 
     it('writes the dispatch marker before the upload', async () => {
-      cloudinary.uploadBuffer.mockImplementationOnce(async () => {
+      cloudinary.uploadFile.mockImplementationOnce(async () => {
         // Visible to another worker before the provider call is made.
         expect(claimsPrisma.rows.get('report:job-1')?.dispatchedAt).toBeInstanceOf(Date);
         return { secureUrl: 'https://cdn.example.com/file.xlsx' };
@@ -249,7 +276,7 @@ describe('ExportProcessor', () => {
 
       await processor.process(makeJob(ExportJobType.WEEKLY_TASKS_REPORT, weeklyData));
 
-      expect(cloudinary.uploadBuffer).toHaveBeenCalledTimes(1);
+      expect(cloudinary.uploadFile).toHaveBeenCalledTimes(1);
       expect(claimsPrisma.rows.get('report:job-1')?.state).toBe('DONE');
     });
 
@@ -261,7 +288,7 @@ describe('ExportProcessor', () => {
       ).rejects.toThrow('database down');
 
       // Nothing left the process, so the claim is given back for the retry.
-      expect(cloudinary.uploadBuffer).not.toHaveBeenCalled();
+      expect(cloudinary.uploadFile).not.toHaveBeenCalled();
       expect(claimsPrisma.rows.get('report:job-1')?.state).toBe('RELEASED');
     });
 
@@ -276,7 +303,7 @@ describe('ExportProcessor', () => {
         processor.process(makeJob(ExportJobType.WEEKLY_TASKS_REPORT, weeklyData)),
       ).rejects.toThrow(/may have completed side effect report:job-1/);
 
-      expect(cloudinary.uploadBuffer).not.toHaveBeenCalled();
+      expect(cloudinary.uploadFile).not.toHaveBeenCalled();
       expect(claimsPrisma.rows.get('report:job-1')).toMatchObject({
         state: 'UNCERTAIN',
         lockedUntil: null,
@@ -291,7 +318,7 @@ describe('ExportProcessor', () => {
       );
 
       expect(result.downloadUrl).toBe('https://cdn.example.com/file.xlsx');
-      expect(cloudinary.uploadBuffer).toHaveBeenCalledTimes(1);
+      expect(cloudinary.uploadFile).toHaveBeenCalledTimes(1);
       expect(claimsPrisma.rows.get('report:job-1')?.state).toBe('DONE');
     });
 
@@ -305,12 +332,12 @@ describe('ExportProcessor', () => {
         processor.process(makeJob(ExportJobType.WEEKLY_TASKS_REPORT, weeklyData)),
       ).rejects.toThrow(/may have completed side effect report:job-1/);
 
-      expect(cloudinary.uploadBuffer).not.toHaveBeenCalled();
+      expect(cloudinary.uploadFile).not.toHaveBeenCalled();
     });
 
     it('does not let another worker take the claim over while the upload is in flight', async () => {
       let otherOutcome: string | undefined;
-      cloudinary.uploadBuffer.mockImplementationOnce(async () => {
+      cloudinary.uploadFile.mockImplementationOnce(async () => {
         // Another worker arrives while this upload is in flight and finds the lease
         // expired. The dispatch marker says the call was made, so it must not take the
         // claim over and repeat the upload.
@@ -343,14 +370,14 @@ describe('ExportProcessor', () => {
         processor.process(makeJob(ExportJobType.WEEKLY_TASKS_REPORT, weeklyData)),
       ).rejects.toThrow('database server');
 
-      expect(cloudinary.uploadBuffer).not.toHaveBeenCalled();
+      expect(cloudinary.uploadFile).not.toHaveBeenCalled();
       // Released, so the retry redoes the query instead of returning an empty result.
       expect(claimsPrisma.rows.get('report:job-1')).toMatchObject({ state: 'RELEASED' });
 
       const retry = await processor.process(makeJob(ExportJobType.WEEKLY_TASKS_REPORT, weeklyData));
 
       expect(prisma.task.findMany).toHaveBeenCalledTimes(2);
-      expect(cloudinary.uploadBuffer).toHaveBeenCalledTimes(1);
+      expect(cloudinary.uploadFile).toHaveBeenCalledTimes(1);
       expect(retry.downloadUrl).toBe('https://cdn.example.com/file.xlsx');
     });
 
@@ -373,11 +400,11 @@ describe('ExportProcessor', () => {
         makeJob(ExportJobType.WEEKLY_TASKS_REPORT, weeklyData),
       );
       expect(replay.downloadUrl).toBe('https://cdn.example.com/file.xlsx');
-      expect(cloudinary.uploadBuffer).toHaveBeenCalledTimes(1);
+      expect(cloudinary.uploadFile).toHaveBeenCalledTimes(1);
     });
 
     it('fails a permanent upload rejection on the first attempt and frees the claim', async () => {
-      cloudinary.uploadBuffer.mockRejectedValueOnce(
+      cloudinary.uploadFile.mockRejectedValueOnce(
         Object.assign(new Error('Cloudinary rejected the file'), { providerStatus: 400 }),
       );
 
@@ -402,7 +429,7 @@ describe('ExportProcessor', () => {
 
       await processor.process(makeJob(ExportJobType.WEEKLY_TASKS_REPORT, weeklyData, 'job-b'));
 
-      expect(cloudinary.uploadBuffer).toHaveBeenCalledTimes(1);
+      expect(cloudinary.uploadFile).toHaveBeenCalledTimes(1);
       expect(mailer.sendReportEmail).toHaveBeenCalledTimes(1);
     });
   });
@@ -437,12 +464,302 @@ describe('ExportProcessor', () => {
 
       const result = await processor.process(job);
 
-      expect(prisma.$transaction).toHaveBeenCalled();
+      expect(prisma.project.count).toHaveBeenCalled();
       expect(prisma.task.groupBy).toHaveBeenCalled();
       expect(mailer.sendReportEmail).toHaveBeenCalledWith(
         expect.objectContaining({ reportType: 'Monthly Organization Report' }),
       );
       expect(result).toHaveProperty('downloadUrl');
+    });
+  });
+
+  describe('process - bounded reads', () => {
+    const utils = jest.requireMock('../utils') as {
+      streamTasksSheet: jest.Mock;
+      createStreamingWorkbook: jest.Mock;
+    };
+
+    // The fixture is in the order the export asks for: createdAt DESC, then id DESC,
+    // so the ids descend inside a timestamp tie exactly as the query returns them.
+    function task(i: number) {
+      return {
+        id: `t-${String(99_999 - i).padStart(5, '0')}`,
+        title: `Task ${i}`,
+        status: i % 4 === 0 ? 'DONE' : i % 4 === 1 ? 'IN_PROGRESS' : 'TODO',
+        priority: 'MEDIUM',
+        dueDate: null,
+        tags: ['alpha'],
+        createdAt: new Date(Date.UTC(2026, 11, 20) - Math.floor(i / 5) * 60_000),
+        updatedAt: new Date(Date.UTC(2026, 11, 20) - Math.floor(i / 5) * 60_000),
+        assignee: { name: 'Ada' },
+        _count: { comments: 1 },
+      };
+    }
+
+    /** The cursor a page resumes from, read out of the keyset predicate it was sent. */
+    function cursorOf(where: any): { at: Date; id: string } | null {
+      const branch = where?.AND?.[1]?.OR?.[1];
+      if (!branch) return null;
+      return { at: branch.createdAt, id: branch.id.lt };
+    }
+
+    /**
+     * Pages the fixture the way `findMany` would: it honours the predicate the
+     * processor sent, then returns the next `take` rows. A fake that ignored the
+     * predicate would pass even if the processor resumed from the wrong row.
+     */
+    function pageThrough(dataset: ReturnType<typeof task>[]) {
+      prisma.task.findMany.mockImplementation(
+        async ({ where, take }: { where: any; take: number }) => {
+          const cursor = cursorOf(where);
+          const start = cursor
+            ? dataset.findIndex(
+                (row) => row.id === cursor.id && row.createdAt.getTime() === cursor.at.getTime(),
+              ) + 1
+            : 0;
+
+          return dataset.slice(start, start + take);
+        },
+      );
+    }
+
+    const projectExportJob = () =>
+      makeJob(ExportJobType.PROJECT_TASKS, {
+        projectId: 'p-1',
+        requesterId: 'u-1',
+        orgId: 'o-1',
+        requestId: 'req-1',
+      });
+
+    it('asks for one page at a time, with the keyset cursor on the second read', async () => {
+      pageThrough(Array.from({ length: 1_200 }, (_, i) => task(i)));
+
+      await processor.process(projectExportJob());
+
+      const calls = prisma.task.findMany.mock.calls.map(
+        ([args]) => args as { where: any; take: number; orderBy: any },
+      );
+      expect(calls.length).toBeGreaterThan(1);
+      expect(calls[0].take).toBe(500);
+      expect(calls[0].where).toEqual({ projectId: 'p-1', deletedAt: null });
+      expect(calls[0].orderBy).toEqual([{ createdAt: 'desc' }, { id: 'desc' }]);
+
+      // Every read after the first resumes after the previous page's last row.
+      expect(calls[1].where).toEqual({
+        AND: [
+          { projectId: 'p-1', deletedAt: null },
+          {
+            OR: [
+              { createdAt: { lt: task(499).createdAt } },
+              { createdAt: task(499).createdAt, id: { lt: task(499).id } },
+            ],
+          },
+        ],
+      });
+    });
+
+    it('streams the whole fixture once, in order, without duplication or omission', async () => {
+      const dataset = Array.from({ length: 1_237 }, (_, i) => task(i));
+      pageThrough(dataset);
+
+      const titles: string[] = [];
+      utils.streamTasksSheet.mockImplementationOnce(
+        async (_workbook: unknown, _name: string, batches: AsyncIterable<{ title: string }[]>) => {
+          let rows = 0;
+          for await (const batch of batches) {
+            titles.push(...batch.map((row) => row.title));
+            rows += batch.length;
+          }
+          return rows;
+        },
+      );
+
+      const result = await processor.process(projectExportJob());
+
+      expect(titles).toEqual(dataset.map((row) => row.title));
+      expect(new Set(titles).size).toBe(1_237);
+      expect(result.rowCount).toBe(1_237);
+    });
+
+    it('fails once, permanently, when the export passes the row limit', async () => {
+      const previous = process.env.EXPORT_MAX_ROWS;
+      process.env.EXPORT_MAX_ROWS = '5';
+      pageThrough(Array.from({ length: 12 }, (_, i) => task(i)));
+
+      let streamed = 0;
+      utils.streamTasksSheet.mockImplementationOnce(
+        async (_workbook: unknown, _name: string, batches: AsyncIterable<unknown[]>) => {
+          for await (const batch of batches) streamed += batch.length;
+          return streamed;
+        },
+      );
+
+      try {
+        await expect(processor.process(projectExportJob())).rejects.toBeInstanceOf(
+          UnrecoverableError,
+        );
+
+        // The read stops on the row that crosses the limit, so no row is ever streamed,
+        // nothing is uploaded, and the claim is free for a corrected run.
+        expect(streamed).toBe(0);
+        expect(cloudinary.uploadFile).not.toHaveBeenCalled();
+        expect(claimsPrisma.rows.get('report:job-1')?.state).toBe('RELEASED');
+
+        await expect(processor.process(projectExportJob())).rejects.toThrow(/5-row limit/);
+      } finally {
+        if (previous === undefined) delete process.env.EXPORT_MAX_ROWS;
+        else process.env.EXPORT_MAX_ROWS = previous;
+      }
+    });
+
+    it('fails promptly, frees the claim and removes the file when the file stream errors mid-read', async () => {
+      const tempPath = '/tmp/velo-export-spec.xlsx';
+      await writeFile(tempPath, 'partial workbook');
+
+      // A stream that has already failed never emits `finish`, and ExcelJS's commit
+      // waits for exactly that. Committing it again would park the job here forever
+      // while it still holds the claim, so `commit` never settles in this test.
+      const neverSettles = jest.fn(() => new Promise<never>(() => undefined));
+      const stream = Object.assign(new EventEmitter(), {
+        destroyed: false,
+        errored: null as Error | null,
+        destroy: jest.fn(),
+      });
+      utils.createStreamingWorkbook.mockReturnValueOnce({
+        workbook: { commit: neverSettles },
+        stream,
+        failure: new Promise<never>((_resolve, reject) => {
+          stream.once('error', reject);
+        }),
+      });
+
+      // The write side fails while rows are still being read, so the export has not
+      // started finalizing yet: that is the window the guard covers.
+      utils.streamTasksSheet.mockImplementationOnce(async () => {
+        const failure = Object.assign(new Error('ENOSPC: no space left on device'), {
+          code: 'ENOSPC',
+        });
+        stream.destroyed = true;
+        stream.errored = failure;
+        stream.emit('error', failure);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        return 0;
+      });
+
+      await expect(processor.process(projectExportJob())).rejects.toThrow(/ENOSPC/);
+
+      expect(neverSettles).not.toHaveBeenCalled();
+      await expect(access(tempPath)).rejects.toThrow();
+      expect(cloudinary.uploadFile).not.toHaveBeenCalled();
+      // The failure happened before dispatch, so the claim is free for a retry.
+      expect(claimsPrisma.rows.get('report:job-1')?.state).toBe('RELEASED');
+    });
+
+    it('stops paging when the file stream fails instead of reading on in the background', async () => {
+      pageThrough(Array.from({ length: 1_200 }, (_, i) => task(i)));
+
+      const stream = Object.assign(new EventEmitter(), {
+        destroyed: false,
+        errored: null as Error | null,
+        destroy: jest.fn(),
+      });
+      utils.createStreamingWorkbook.mockReturnValueOnce({
+        workbook: { commit: jest.fn(() => new Promise<never>(() => undefined)) },
+        stream,
+        failure: new Promise<never>((_resolve, reject) => {
+          stream.once('error', reject);
+        }),
+      });
+
+      // The sheet writer keeps pulling pages, as the real one does while it waits for
+      // the next batch: without cancellation it reads on after the failure.
+      utils.streamTasksSheet.mockImplementationOnce(
+        async (_workbook: unknown, _name: string, batches: AsyncIterable<unknown[]>) => {
+          const pages = batches[Symbol.asyncIterator]();
+          await pages.next();
+
+          const failure = Object.assign(new Error('ENOSPC: no space left on device'), {
+            code: 'ENOSPC',
+          });
+          stream.destroyed = true;
+          stream.errored = failure;
+          stream.emit('error', failure);
+
+          await new Promise((resolve) => setTimeout(resolve, 30));
+          await pages.next();
+          return 500;
+        },
+      );
+
+      await expect(processor.process(projectExportJob())).rejects.toThrow(/ENOSPC/);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+
+      // One page was in flight; the next one is never asked for.
+      expect(prisma.task.findMany).toHaveBeenCalledTimes(1);
+    });
+
+    it('uploads the temp file the streamed workbook was written to', async () => {
+      pageThrough([task(0), task(1)]);
+
+      await processor.process(projectExportJob());
+
+      expect(cloudinary.uploadFile).toHaveBeenCalledWith(
+        '/tmp/velo-export-spec.xlsx',
+        expect.stringMatching(/^tasks-.*\.xlsx$/),
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'velo/exports',
+      );
+      expect(cloudinary.uploadBuffer).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('process - BIWEEKLY_PROJECTS_REPORT aggregation', () => {
+    it('counts tasks per batch instead of loading every task of every project', async () => {
+      prisma.project.findMany.mockResolvedValue([
+        {
+          id: 'p-1',
+          name: 'One',
+          status: 'ACTIVE',
+          createdAt: new Date('2026-12-01'),
+          _count: { members: 4 },
+        },
+        {
+          id: 'p-2',
+          name: 'Two',
+          status: 'ACTIVE',
+          createdAt: new Date('2026-12-02'),
+          _count: { members: 2 },
+        },
+      ]);
+      prisma.task.groupBy
+        .mockResolvedValueOnce([
+          { projectId: 'p-1', status: 'DONE', _count: { _all: 3 } },
+          { projectId: 'p-1', status: 'TODO', _count: { _all: 1 } },
+        ])
+        .mockResolvedValueOnce([{ projectId: 'p-2', _count: { _all: 1 } }]);
+
+      const job = makeJob(ExportJobType.BIWEEKLY_PROJECTS_REPORT, {
+        orgId: 'o-1',
+        ownerEmail: 'o@a.com',
+        ownerName: 'Owner',
+        orgName: 'Acme',
+      });
+
+      const result = await processor.process(job);
+
+      // No task rows are read at all: the counters come from two grouped queries per batch.
+      expect(prisma.task.findMany).not.toHaveBeenCalled();
+      expect(prisma.task.groupBy).toHaveBeenCalledTimes(2);
+      expect(prisma.task.groupBy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          by: ['projectId', 'status'],
+          where: { projectId: { in: ['p-1', 'p-2'] }, deletedAt: null },
+        }),
+      );
+      expect(result.rowCount).toBe(2);
+      expect(mailer.sendReportEmail).toHaveBeenCalledWith(
+        expect.objectContaining({ reportType: 'Bi-Weekly Projects Report', rowCount: 2 }),
+      );
     });
   });
 

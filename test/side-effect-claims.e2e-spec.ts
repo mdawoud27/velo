@@ -65,7 +65,7 @@ describe('Queued side effects (e2e)', () => {
 
   it('uploads and emails once when the email fails after the upload and the job is re-run', async () => {
     const cloudinary = {
-      uploadBuffer: jest.fn().mockResolvedValue({ secureUrl: 'https://cdn.example.com/r.xlsx' }),
+      uploadFile: jest.fn().mockResolvedValue({ secureUrl: 'https://cdn.example.com/r.xlsx' }),
     };
     const mailer = {
       sendReportEmail: jest
@@ -82,13 +82,31 @@ describe('Queued side effects (e2e)', () => {
       /A previous attempt may have completed side effect report:job-1/,
     );
 
-    expect(cloudinary.uploadBuffer).toHaveBeenCalledTimes(1);
+    expect(cloudinary.uploadFile).toHaveBeenCalledTimes(1);
     expect(mailer.sendReportEmail).toHaveBeenCalledTimes(1);
   });
 
   it('uploads and emails once when two workers run the same scheduled report concurrently', async () => {
+    // The overlap is enforced, not hoped for. The first worker is parked inside the
+    // upload — the window in which it holds the claim — until the second worker has run
+    // and been refused. Racing two `process` calls instead would make the result depend
+    // on how fast the first one finishes: once it commits the claim, the second finds it
+    // DONE and returns the recorded result rather than being rejected.
+    let uploadReached = (): void => undefined;
+    const reachedUpload = new Promise<void>((resolve) => {
+      uploadReached = resolve;
+    });
+    let releaseUpload = (): void => undefined;
+    const mayFinishUpload = new Promise<void>((resolve) => {
+      releaseUpload = resolve;
+    });
+
     const cloudinary = {
-      uploadBuffer: jest.fn().mockResolvedValue({ secureUrl: 'https://cdn.example.com/r.xlsx' }),
+      uploadFile: jest.fn(async () => {
+        uploadReached();
+        await mayFinishUpload;
+        return { secureUrl: 'https://cdn.example.com/r.xlsx' };
+      }),
     };
     const mailer = { sendReportEmail: jest.fn().mockResolvedValue(undefined) };
 
@@ -96,24 +114,21 @@ describe('Queued side effects (e2e)', () => {
 
     // Two jobs from two scheduler runs for the same org and period. The loser must not
     // complete as if it had produced the report.
-    const results = await Promise.allSettled([
-      processor.process(reportJob('job-a') as any),
-      processor.process(reportJob('job-b') as any),
-    ]);
+    const winner = processor.process(reportJob('job-a') as any);
+    await reachedUpload;
 
-    expect(cloudinary.uploadBuffer).toHaveBeenCalledTimes(1);
+    const loser = await processor.process(reportJob('job-b') as any).then(
+      () => null,
+      (err: Error) => err,
+    );
+
+    releaseUpload();
+    const fulfilled = await winner;
+
+    expect(loser?.message).toMatch(/still owned by another worker/);
+    expect(fulfilled.downloadUrl).toBe('https://cdn.example.com/r.xlsx');
+    expect(cloudinary.uploadFile).toHaveBeenCalledTimes(1);
     expect(mailer.sendReportEmail).toHaveBeenCalledTimes(1);
-
-    const fulfilled = results.filter((r) => r.status === 'fulfilled');
-    const rejected = results.filter((r) => r.status === 'rejected');
-    expect(fulfilled).toHaveLength(1);
-    expect(rejected).toHaveLength(1);
-    expect((rejected[0] as PromiseRejectedResult).reason.message).toMatch(
-      /still owned by another worker/,
-    );
-    expect((fulfilled[0] as PromiseFulfilledResult<any>).value.downloadUrl).toBe(
-      'https://cdn.example.com/r.xlsx',
-    );
   });
 
   it('sends the same email job once when the send succeeded and the processor then threw', async () => {
@@ -199,7 +214,7 @@ describe('Queued side effects (e2e)', () => {
 
   it('delays the job while another worker holds the claim, then runs the effect once after the lease ends', async () => {
     const cloudinary = {
-      uploadBuffer: jest.fn().mockResolvedValue({ secureUrl: 'https://cdn.example.com/r.xlsx' }),
+      uploadFile: jest.fn().mockResolvedValue({ secureUrl: 'https://cdn.example.com/r.xlsx' }),
     };
     const mailer = { sendReportEmail: jest.fn().mockResolvedValue(undefined) };
     const processor = makeExportProcessor(cloudinary, mailer);
@@ -216,7 +231,7 @@ describe('Queued side effects (e2e)', () => {
     // DelayedError keeps the attempt count, and a plain error would fail the job.
     expect(error).toBeInstanceOf(DelayedError);
     expect(job.moveToDelayed).toHaveBeenCalledWith(leaseEnd, 'worker-token');
-    expect(cloudinary.uploadBuffer).not.toHaveBeenCalled();
+    expect(cloudinary.uploadFile).not.toHaveBeenCalled();
 
     await new Promise((resolve) => setTimeout(resolve, Math.max(0, leaseEnd - Date.now()) + 150));
 
@@ -224,12 +239,12 @@ describe('Queued side effects (e2e)', () => {
     const result = await processor.process(retried as any);
 
     expect(result.downloadUrl).toBe('https://cdn.example.com/r.xlsx');
-    expect(cloudinary.uploadBuffer).toHaveBeenCalledTimes(1);
+    expect(cloudinary.uploadFile).toHaveBeenCalledTimes(1);
     expect(mailer.sendReportEmail).toHaveBeenCalledTimes(1);
   });
 
   it('never repeats an effect whose dispatch marker survived a worker that died', async () => {
-    const cloudinary = { uploadBuffer: jest.fn() };
+    const cloudinary = { uploadFile: jest.fn() };
     const mailer = { sendReportEmail: jest.fn() };
     const processor = makeExportProcessor(cloudinary, mailer);
 
@@ -244,7 +259,7 @@ describe('Queued side effects (e2e)', () => {
     );
 
     // The provider is not called again, and the row records why.
-    expect(cloudinary.uploadBuffer).not.toHaveBeenCalled();
+    expect(cloudinary.uploadFile).not.toHaveBeenCalled();
     expect(mailer.sendReportEmail).not.toHaveBeenCalled();
     const row = await prisma.sideEffectClaim.findUnique({ where: { key: 'report:job-dead' } });
     expect(row?.state).toBe('UNCERTAIN');
@@ -253,7 +268,7 @@ describe('Queued side effects (e2e)', () => {
 
   it('throws instead of completing while another worker still holds the lease', async () => {
     const cloudinary = {
-      uploadBuffer: jest.fn().mockResolvedValue({ secureUrl: 'https://cdn.example.com/r.xlsx' }),
+      uploadFile: jest.fn().mockResolvedValue({ secureUrl: 'https://cdn.example.com/r.xlsx' }),
     };
     const mailer = { sendReportEmail: jest.fn().mockResolvedValue(undefined) };
     const processor = makeExportProcessor(cloudinary, mailer);
@@ -265,7 +280,7 @@ describe('Queued side effects (e2e)', () => {
       /still owned by another worker/,
     );
 
-    expect(cloudinary.uploadBuffer).not.toHaveBeenCalled();
+    expect(cloudinary.uploadFile).not.toHaveBeenCalled();
     // The job claim is given back, so a later attempt of this job is not stuck on a
     // claim for an effect that never ran.
     const row = await prisma.sideEffectClaim.findUnique({ where: { key: 'report:job-blocked' } });
@@ -277,7 +292,7 @@ describe('Queued side effects (e2e)', () => {
 
   it('takes over an expired lease and runs the effect', async () => {
     const cloudinary = {
-      uploadBuffer: jest.fn().mockResolvedValue({ secureUrl: 'https://cdn.example.com/r.xlsx' }),
+      uploadFile: jest.fn().mockResolvedValue({ secureUrl: 'https://cdn.example.com/r.xlsx' }),
     };
     const mailer = { sendReportEmail: jest.fn().mockResolvedValue(undefined) };
     const processor = makeExportProcessor(cloudinary, mailer);
@@ -292,7 +307,7 @@ describe('Queued side effects (e2e)', () => {
     const result = await processor.process(reportJob('job-expired') as any);
 
     expect(result.downloadUrl).toBe('https://cdn.example.com/r.xlsx');
-    expect(cloudinary.uploadBuffer).toHaveBeenCalledTimes(1);
+    expect(cloudinary.uploadFile).toHaveBeenCalledTimes(1);
     const row = await prisma.sideEffectClaim.findUnique({
       where: { key: 'report:job-expired' },
     });
@@ -302,7 +317,7 @@ describe('Queued side effects (e2e)', () => {
 
   it('does not re-upload after an uncertain failure, and reports the job as failed', async () => {
     const cloudinary = {
-      uploadBuffer: jest.fn().mockResolvedValue({ secureUrl: 'https://cdn.example.com/r.xlsx' }),
+      uploadFile: jest.fn().mockResolvedValue({ secureUrl: 'https://cdn.example.com/r.xlsx' }),
     };
     const mailer = {
       sendReportEmail: jest
@@ -324,7 +339,7 @@ describe('Queued side effects (e2e)', () => {
     await expect(processor.process(reportJob('job-uncertain') as any)).rejects.toThrow(
       /may have completed side effect report:job-uncertain/,
     );
-    expect(cloudinary.uploadBuffer).toHaveBeenCalledTimes(1);
+    expect(cloudinary.uploadFile).toHaveBeenCalledTimes(1);
 
     // Status polling reports the export as failed, with the reason, not completed.
     const queue = {
@@ -435,7 +450,7 @@ describe('Queued side effects (e2e)', () => {
 
   it('releases the claims when the preparation fails before the upload and the retry redoes it', async () => {
     const cloudinary = {
-      uploadBuffer: jest.fn().mockResolvedValue({ secureUrl: 'https://cdn.example.com/r.xlsx' }),
+      uploadFile: jest.fn().mockResolvedValue({ secureUrl: 'https://cdn.example.com/r.xlsx' }),
     };
     const mailer = { sendReportEmail: jest.fn().mockResolvedValue(undefined) };
     const processor = makeExportProcessor(cloudinary, mailer);
@@ -450,14 +465,14 @@ describe('Queued side effects (e2e)', () => {
       'database server',
     );
 
-    expect(cloudinary.uploadBuffer).not.toHaveBeenCalled();
+    expect(cloudinary.uploadFile).not.toHaveBeenCalled();
     const released = await prisma.sideEffectClaim.findUnique({ where: { key: 'report:job-prep' } });
     expect(released?.state).toBe('RELEASED');
 
     findMany.mockRestore();
     const retry = await processor.process(reportJob('job-prep') as any);
 
-    expect(cloudinary.uploadBuffer).toHaveBeenCalledTimes(1);
+    expect(cloudinary.uploadFile).toHaveBeenCalledTimes(1);
     expect(retry.downloadUrl).toBe('https://cdn.example.com/r.xlsx');
   });
 
@@ -465,7 +480,7 @@ describe('Queued side effects (e2e)', () => {
     const nested = Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' });
     const fetchFailure = Object.assign(new TypeError('fetch failed'), { cause: nested });
 
-    const cloudinary = { uploadBuffer: jest.fn().mockRejectedValueOnce(fetchFailure) };
+    const cloudinary = { uploadFile: jest.fn().mockRejectedValueOnce(fetchFailure) };
     const mailer = { sendReportEmail: jest.fn().mockResolvedValue(undefined) };
     const processor = makeExportProcessor(cloudinary, mailer);
 
@@ -483,7 +498,7 @@ describe('Queued side effects (e2e)', () => {
     await createTask(prisma, project.id, user.id);
 
     const cloudinary = {
-      uploadBuffer: jest
+      uploadFile: jest
         .fn()
         .mockResolvedValueOnce({ secureUrl: 'https://cdn.example.com/first.xlsx' })
         .mockResolvedValueOnce({ secureUrl: 'https://cdn.example.com/second.xlsx' }),
@@ -506,6 +521,6 @@ describe('Queued side effects (e2e)', () => {
     expect(first.rowCount).toBe(1);
     expect(second.rowCount).toBe(2);
     expect(second.downloadUrl).toBe('https://cdn.example.com/second.xlsx');
-    expect(cloudinary.uploadBuffer).toHaveBeenCalledTimes(2);
+    expect(cloudinary.uploadFile).toHaveBeenCalledTimes(2);
   });
 });
