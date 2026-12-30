@@ -27,9 +27,9 @@ docker run -d --name velo-load-redis -p 6379:6379 redis:7-alpine
 ## Setup
 
 ```sh
-# 1. Schema on an empty database that only holds load data — the seed truncates it.
-export DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/velo_load"
-pnpm prisma db push --accept-data-loss
+# 1. Schema on an empty database that only holds load data. The seed truncates it.
+export LOAD_DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/velo_load"
+DATABASE_URL="$LOAD_DATABASE_URL" pnpm prisma db push --accept-data-loss
 
 # 2. Dataset: 20 users + 1 admin, 1 org, 2 teams, 40 projects, 20,000 tasks.
 node load/seed.mjs
@@ -42,9 +42,15 @@ NODE_ENV=production node dist/src/main.js
 ```
 
 `load/.env.load` is the environment the baseline was run with; copy the keys you need
-into `.env`. The app needs the usual required configuration (`src/config/constants`) —
+into `.env`. The app needs the usual required configuration (`src/config/constants`).
 Stripe, SMTP and Groq values can be dummy for a load run. The export worker does reach
 Cloudinary, which needs a real account to finish an export (see "What is not measured").
+
+The seed only ever runs against a load database. It reads `LOAD_DATABASE_URL` and never
+`DATABASE_URL`, refuses to start when that variable is unset, and refuses when
+`LOAD_DATABASE_URL` and `DATABASE_URL` name the same host, port and database. A shell
+that still exports the application's connection string therefore cannot reach its
+`TRUNCATE`.
 
 ## Running
 
@@ -56,6 +62,17 @@ k6 run -e LOAD_DURATION=30s -e LOAD_RATE_SCALE=2 load/k6/profile.js
 
 Default mix, per second: list 4, board 3, update 2, export 0.5. `LOAD_RATE_SCALE`
 multiplies all four. `LOAD_SCENARIO` takes `all`, `list`, `board`, `update`, `export`.
+
+The run fails, with a non-zero exit, when the executor drops a scheduled iteration (the
+profile could not keep up), when any enabled endpoint's error rate passes 1%, when a
+`check()` fails, or when an endpoint's p95 passes its bound in the thresholds block. The
+thresholds are per endpoint and only for the scenarios the run enables, so a single
+endpoint run does not evaluate the other three.
+
+`LOAD_MAX_VUS` caps the executor's VU ceiling. Lowering it under the rate is how the
+dropped-iteration gate is exercised, for example
+`k6 run -e LOAD_DURATION=5s -e LOAD_RATE_SCALE=20 -e LOAD_MAX_VUS=1 load/k6/profile.js`,
+which drops iterations and exits non-zero on purpose.
 
 Sample the things k6 cannot see (Redis latency, DB connections, queue depth and age, API
 process memory) in a second terminal, then Ctrl-C it after the run:
@@ -72,8 +89,8 @@ agree (see the results doc).
 
 `src/app.module.ts` throttles at **100 requests per minute per client identity**. A
 single-IP load run would measure the throttler instead of the API. Each k6 VU therefore
-sends its own `X-Forwarded-For`, which the app honours only when `trust proxy` is set —
-that is why the API has to run with `NODE_ENV=production` for a load run. Keep each VU's
+sends its own `X-Forwarded-For`, which the app honours only when `trust proxy` is set.
+That is why the API has to run with `NODE_ENV=production` for a load run. Keep each VU's
 request rate under 100/min: at the default mix, 20 VUs carry 8.9 requests/second, which
 is about 27/minute per VU.
 

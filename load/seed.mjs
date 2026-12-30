@@ -13,8 +13,10 @@
  * and the same distribution every run, because the only randomness is a seeded PRNG.
  * Row ids differ between runs, which is why they are written out rather than derived.
  *
- * The script truncates every table in the target database first. Point it at a
- * database that only holds load data — `DATABASE_URL` from `load/README.md` does.
+ * The script truncates every table in the target database first, so it reads
+ * `LOAD_DATABASE_URL` and never `DATABASE_URL`: a shell that still exports the
+ * application's connection string cannot reach the truncate. It also refuses when the
+ * two variables name the same database.
  */
 import { createRequire } from 'node:module';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -38,8 +40,36 @@ const PASSWORD = process.env.LOAD_PASSWORD ?? 'LoadTest!2026';
 const ADMIN_EMAIL = 'load-admin@velo.test';
 const USER_EMAIL = (i) => `load-user-${i}@velo.test`;
 
-if (!process.env.DATABASE_URL) {
-  console.error('DATABASE_URL must be set (see load/README.md)');
+/**
+ * host:port/database, so two spellings of the same target compare equal: the loopback
+ * aliases collapse to one name, the database name loses its slashes, and user info is
+ * ignored because the same database reached by another role is still the same database.
+ */
+const LOOPBACK = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
+function target(url) {
+  const parsed = new URL(url);
+  const host = LOOPBACK.has(parsed.hostname) ? 'loopback' : parsed.hostname.toLowerCase();
+  const database = parsed.pathname.replace(/^\/+/, '').replace(/\/+$/, '');
+  return `${host}:${parsed.port || '5432'}/${database}`;
+}
+
+const LOAD_DATABASE_URL = process.env.LOAD_DATABASE_URL;
+const APP_DATABASE_URL = process.env.DATABASE_URL;
+
+if (!LOAD_DATABASE_URL) {
+  console.error(
+    'LOAD_DATABASE_URL must be set to the load-test database (see load/README.md).\n' +
+      'The seed truncates every table in its target, so it does not fall back to DATABASE_URL.',
+  );
+  process.exit(2);
+}
+
+if (APP_DATABASE_URL && target(APP_DATABASE_URL) === target(LOAD_DATABASE_URL)) {
+  console.error(
+    `LOAD_DATABASE_URL and DATABASE_URL point at the same database (${target(LOAD_DATABASE_URL)}).\n` +
+      'The seed truncates every table in its target; point LOAD_DATABASE_URL at a load-test database.',
+  );
   process.exit(2);
 }
 
@@ -59,7 +89,7 @@ const random = prng(329);
 const pick = (items) => items[Math.floor(random() * items.length)];
 
 const prisma = new PrismaClient({
-  adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL }),
+  adapter: new PrismaPg({ connectionString: LOAD_DATABASE_URL }),
 });
 
 async function truncate() {

@@ -8,6 +8,8 @@
  * The dataset comes from `load/seed.mjs` (load/.data/dataset.json). Set LOAD_DATASET to
  * point somewhere else. Durations and rates are overridable with LOAD_DURATION (k6
  * duration string, default 60s) and LOAD_RATE_SCALE (multiplier on every rate).
+ * LOAD_MAX_VUS caps the executor's VU ceiling; lowering it under the rate is how the
+ * dropped-iteration gate is exercised (see load/README.md).
  *
  * Client identity: the API throttles at 100 requests per minute per client identity
  * (`src/app.module.ts`). Every VU therefore presents its own X-Forwarded-For, which the
@@ -23,6 +25,8 @@ const BASE_URL = __ENV.LOAD_BASE_URL || dataset.baseUrl;
 const DURATION = __ENV.LOAD_DURATION || '60s';
 const SCALE = Number(__ENV.LOAD_RATE_SCALE || 1);
 const SCENARIO = __ENV.LOAD_SCENARIO || 'all';
+/** Caps the executor's VU ceiling, so the dropped-iteration gate can be exercised. */
+const MAX_VUS = Number(__ENV.LOAD_MAX_VUS || 0);
 
 // Rate per second for each endpoint at SCALE=1. The mix is a small team's traffic:
 // reads outnumber writes, and an export is a rare, deliberate action.
@@ -35,8 +39,8 @@ const scenario = (rate, exec, extra = {}) => ({
   rate: Math.max(1, Math.round(rate * SCALE * 60)),
   timeUnit: '1m',
   duration: DURATION,
-  preAllocatedVUs: Math.max(2, Math.ceil(rate * 2)),
-  maxVUs: Math.max(10, Math.ceil(rate * 10)),
+  preAllocatedVUs: Math.min(MAX_VUS || Infinity, Math.max(2, Math.ceil(rate * 2))),
+  maxVUs: MAX_VUS || Math.max(10, Math.ceil(rate * 10)),
   exec,
   gracefulStop: '5s',
   ...extra,
@@ -48,16 +52,37 @@ if (SCENARIO === 'all' || SCENARIO === 'board') scenarios.board = scenario(RATES
 if (SCENARIO === 'all' || SCENARIO === 'update') scenarios.update = scenario(RATES.update, 'updateTask');
 if (SCENARIO === 'all' || SCENARIO === 'export') scenarios.export = scenario(RATES.export, 'enqueueExport');
 
+/**
+ * Guardrails, not targets: a run that crosses one of these is not a baseline.
+ *
+ * `dropped_iterations` is the one that catches a run which could not keep up: a
+ * constant-arrival-rate executor drops iterations when it runs out of VUs instead of
+ * failing, so without it a saturated run passes on the HTTP metrics alone. `checks`
+ * catches a 200 whose body is wrong. Failure and latency are per endpoint, so a
+ * low-volume endpoint cannot hide inside the mixed rate: export is 30 of 570
+ * scheduled requests, where five failures is 17% of that endpoint and under 1% overall.
+ */
+const ENDPOINTS = {
+  list: { tag: 'project-list', p95: 1500 },
+  board: { tag: 'project-board', p95: 2500 },
+  update: { tag: 'task-update', p95: 1500 },
+  export: { tag: 'export-enqueue', p95: 1500 },
+};
+
+const thresholds = {
+  dropped_iterations: ['count==0'],
+  checks: ['rate>0.99'],
+};
+
+for (const [key, { tag, p95 }] of Object.entries(ENDPOINTS)) {
+  if (!scenarios[key]) continue;
+  thresholds[`http_req_failed{endpoint:${tag}}`] = ['rate<0.01'];
+  thresholds[`http_req_duration{endpoint:${tag}}`] = [`p(95)<${p95}`];
+}
+
 export const options = {
   scenarios,
-  thresholds: {
-    // Guardrails, not targets: a run that crosses these is not a baseline.
-    http_req_failed: ['rate<0.01'],
-    'http_req_duration{endpoint:project-list}': ['p(95)<1500'],
-    'http_req_duration{endpoint:project-board}': ['p(95)<2500'],
-    'http_req_duration{endpoint:task-update}': ['p(95)<1500'],
-    'http_req_duration{endpoint:export-enqueue}': ['p(95)<1500'],
-  },
+  thresholds,
   summaryTrendStats: ['avg', 'min', 'med', 'p(90)', 'p(95)', 'p(99)', 'max', 'count'],
 };
 
