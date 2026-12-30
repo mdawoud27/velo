@@ -11,6 +11,7 @@
 | [`api-docs.md`](./api-docs.md)       | REST API reference, all endpoints grouped by module with request/response shapes, auth requirements, error codes, and rate limits                                        |
 | [`arch-docs.md`](./arch-docs.md)     | Runtime architecture, request-path and tenant-boundary diagrams, the room model, the adapter, tenant, claim, outbox and cron lock decisions, and the verified baseline   |
 | [`query-plans.md`](./query-plans.md) | The query shapes the list endpoints send, what they cost at a documented data volume, the indexes that evidence justified, and the ones it did not |
+| [`export-memory.md`](./export-memory.md) | What the Excel exports cost the worker before and after issue 328, the row limit derived from that measurement, and the probe that reproduces it |
 
 ## System Overview
 

@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createHash } from 'crypto';
+import { openAsBlob } from 'node:fs';
 import type { UploadedFile } from 'src/users/types';
 import {
   CloudinaryCredentials,
@@ -136,6 +137,42 @@ export class CloudinaryService {
     }
 
     return this.toUploadResult(payload); // returns { publicId, secureUrl, resourceType }
+  }
+
+  /**
+   * Uploads a file from disk without reading it into memory.
+   *
+   * The export path streams a workbook to a temp file, and the whole point of that is
+   * to keep peak memory independent of the row count. Reading the file back into a
+   * Buffer here would give that back, so the body is a file-backed Blob that the
+   * multipart encoder streams from disk.
+   */
+  async uploadFile(
+    filePath: string,
+    filename: string,
+    mimetype: string,
+    folder: string,
+  ): Promise<CloudinaryUploadResult> {
+    const credentials = this.getCredentials();
+    const timestamp = this.timestamp();
+    const formData = new FormData();
+
+    this.appendSignedParams(formData, { folder, timestamp }, credentials);
+    formData.append('file', await openAsBlob(filePath, { type: mimetype }), filename);
+
+    const response = await fetch(this.endpoint(credentials.cloudName, 'auto', 'upload'), {
+      method: 'POST',
+      body: formData,
+      signal: AbortSignal.timeout(120_000), // an export is larger than an avatar
+    });
+
+    const payload = await this.readJson(response);
+
+    if (!response.ok) {
+      throw this.providerFailure('Cloudinary file upload failed', payload, response.status);
+    }
+
+    return this.toUploadResult(payload);
   }
 
   private appendSignedParams(

@@ -1,10 +1,13 @@
 import { Processor, WorkerHost } from '@nestjs/bullmq';
 import { Job } from 'bullmq';
 import ExcelJS from 'exceljs';
+import { unlink } from 'node:fs/promises';
+import { finished } from 'node:stream/promises';
 import { EXPORT_QUEUE, ExportJobType } from '../constants';
+import { EXPORT_BATCH_SIZE, EXPORT_WORKBOOK_MIME } from '../constants/export.constants';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { CloudinaryService } from 'src/cloudinary/cloudinary.service';
-import { TaskStatus } from '@prisma/client';
+import { Prisma, TaskStatus } from '@prisma/client';
 import {
   BiweeklyProjectsReportJobData,
   ExportClaimContext,
@@ -14,7 +17,18 @@ import {
   TaskRow,
   WeeklyTasksReportJobData,
 } from '../interfaces';
-import { addSummarySheet, buildTasksSheet, sanitizeFilename, workbookToBuffer } from '../utils';
+import {
+  BatchCursor,
+  ExportRowLimitExceededError,
+  createStreamingWorkbook,
+  exportTempPath,
+  readInBatches,
+  resolveExportRowLimit,
+  sanitizeFilename,
+  streamSummarySheet,
+  streamTasksSheet,
+  workbookToBuffer,
+} from '../utils';
 import { MailService } from 'src/mail/mail.service';
 import { LoggerService } from 'src/logger/logger.service';
 import { SideEffectClaimService } from 'src/queue/services/side-effect-claim.service';
@@ -32,6 +46,64 @@ import {
  * attempted under a claim that says nothing about it.
  */
 type MarkDispatched = () => Promise<void>;
+
+/** The columns a task export reads. Nothing outside the sheet and its counters. */
+const TASK_EXPORT_SELECT = {
+  id: true,
+  title: true,
+  status: true,
+  priority: true,
+  dueDate: true,
+  tags: true,
+  createdAt: true,
+  updatedAt: true,
+  assignee: { select: { name: true } },
+  _count: { select: { comments: true } },
+} satisfies Prisma.TaskSelect;
+
+type TaskExportRow = Prisma.TaskGetPayload<{ select: typeof TASK_EXPORT_SELECT }>;
+
+/** The columns a projects report reads. */
+const PROJECT_EXPORT_SELECT = {
+  id: true,
+  name: true,
+  status: true,
+  createdAt: true,
+  _count: { select: { members: true } },
+} satisfies Prisma.ProjectSelect;
+
+type ProjectExportRow = Prisma.ProjectGetPayload<{ select: typeof PROJECT_EXPORT_SELECT }>;
+
+/** The columns a members sheet reads. */
+const MEMBER_EXPORT_SELECT = {
+  id: true,
+  role: true,
+  joinedAt: true,
+  user: { select: { name: true, email: true } },
+} satisfies Prisma.OrgMemberSelect;
+
+type MemberExportRow = Prisma.OrgMemberGetPayload<{ select: typeof MEMBER_EXPORT_SELECT }>;
+
+/** What the summary sheet reports, accumulated one batch at a time. */
+interface TaskTotals {
+  total: number;
+  done: number;
+  inProgress: number;
+  overdue: number;
+}
+
+/** The task-list exports: the two that read every task matching a filter. */
+interface TaskWorkbookOptions {
+  job: Job;
+  where: Prisma.TaskWhereInput;
+  /** The column the export is ordered by, descending, with `id` as the tiebreak. */
+  orderColumn: 'createdAt' | 'updatedAt';
+  sheetName: string;
+  filename: string;
+  period: string;
+  /** Progress to report once the workbook file is complete. */
+  progress: number;
+}
 
 @Processor(EXPORT_QUEUE)
 export class ExportProcessor extends WorkerHost {
@@ -83,63 +155,35 @@ export class ExportProcessor extends WorkerHost {
       async (markDispatched) => {
         await job.updateProgress(10);
 
-        const tasks = await this.prisma.task.findMany({
+        const file = await this.writeTaskWorkbook({
+          job,
           where: { projectId, deletedAt: null },
-          include: {
-            assignee: { select: { name: true, email: true } },
-            creator: { select: { name: true } },
-            _count: { select: { comments: true } },
-          },
-          orderBy: { createdAt: 'desc' },
-        });
-
-        await job.updateProgress(40);
-
-        const rows: TaskRow[] = tasks.map((t) => ({
-          title: t.title,
-          status: t.status,
-          priority: t.priority,
-          assigneeName: t.assignee?.name ?? 'Unassigned',
-          dueDate: t.dueDate ? t.dueDate.toLocaleDateString() : '—',
-          tags: t.tags.join(', '),
-          commentsCount: t._count.comments,
-          createdAt: t.createdAt.toLocaleDateString(),
-        }));
-
-        const workbook = new ExcelJS.Workbook();
-        workbook.creator = 'Velo';
-        workbook.created = new Date();
-
-        buildTasksSheet(workbook, 'Tasks', rows);
-        addSummarySheet(workbook, {
-          total: tasks.length,
-          done: tasks.filter((t) => t.status === TaskStatus.DONE).length,
-          inProgress: tasks.filter((t) => t.status === 'IN_PROGRESS').length,
-          overdue: tasks.filter(
-            (t) => t.dueDate && t.dueDate < new Date() && t.status !== TaskStatus.DONE,
-          ).length,
+          orderColumn: 'createdAt',
+          sheetName: 'Tasks',
+          filename,
           period: `As of ${new Date().toLocaleDateString()}`,
+          progress: 70,
         });
 
-        await job.updateProgress(70);
+        try {
+          await markDispatched();
+          const result = await this.cloudinary.uploadFile(
+            file.path,
+            filename,
+            EXPORT_WORKBOOK_MIME,
+            'velo/exports',
+          );
 
-        const buffer = await workbookToBuffer(workbook);
+          this.logger.log(`Project export complete: ${result.secureUrl}`);
 
-        await markDispatched();
-        const result = await this.cloudinary.uploadBuffer(
-          buffer,
-          filename,
-          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-          'velo/exports',
-        );
-
-        this.logger.log(`Project export complete: ${result.secureUrl}`);
-
-        return {
-          downloadUrl: result.secureUrl,
-          filename,
-          rowCount: tasks.length,
-        };
+          return {
+            downloadUrl: result.secureUrl,
+            filename,
+            rowCount: file.rowCount,
+          };
+        } finally {
+          await removeTempFile(file.path);
+        }
       },
       // The status endpoint authorizes a poll from the job's data, which the queue
       // drops with the job, so the claim result keeps the request it belongs to.
@@ -153,80 +197,60 @@ export class ExportProcessor extends WorkerHost {
   ): Promise<ExportJobResult> {
     const { orgId, ownerEmail, ownerName, orgName, period } = job.data;
 
-    const weekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
-    const reportPeriod = `${weekAgo.toLocaleDateString()} – ${new Date().toLocaleDateString()}`;
+    // One clock reading for the whole report. The window is closed at the top by this
+    // `asOf`, so a task edited while the report runs moves out of the window instead of
+    // moving above the cursor and being skipped: the pages stay over a set whose order
+    // key cannot change underneath them.
+    const asOf = new Date();
+    const weekAgo = new Date(asOf.getTime() - 7 * 24 * 60 * 60 * 1000);
+    const reportPeriod = `${weekAgo.toLocaleDateString()} – ${asOf.toLocaleDateString()}`;
     const filename = `weekly-tasks-${sanitizeFilename(orgName)}-${job.id}.xlsx`;
 
     return this.runGuarded(job, this.reportKeys(job, orgId, period), async (markDispatched) => {
-      const tasks = await this.prisma.task.findMany({
+      const file = await this.writeTaskWorkbook({
+        job,
         where: {
           project: { team: { orgId } },
           deletedAt: null,
-          // Tasks created OR updated this week
-          OR: [{ createdAt: { gte: weekAgo } }, { updatedAt: { gte: weekAgo } }],
+          // Created or edited this week, up to the instant the report started. A task
+          // created in the window has updatedAt == createdAt, so this covers both
+          // without a second OR branch that the cursor could contradict.
+          updatedAt: { gte: weekAgo, lte: asOf },
         },
-        include: {
-          assignee: { select: { name: true } },
-          project: { select: { name: true } },
-          _count: { select: { comments: true } },
-        },
-        orderBy: { updatedAt: 'desc' },
+        orderColumn: 'updatedAt',
+        sheetName: 'Tasks This Week',
+        filename,
+        period: `Week of ${weekAgo.toLocaleDateString()} – ${asOf.toLocaleDateString()}`,
+        progress: 70,
       });
 
-      await job.updateProgress(40);
+      try {
+        await markDispatched();
+        const { downloadUrl } = await this.uploadAndNotify(
+          file.path,
+          filename,
+          'velo/reports/weekly',
+          async (url) => {
+            await this.mailer.sendReportEmail({
+              to: ownerEmail,
+              name: ownerName,
+              orgName,
+              reportType: 'Weekly Tasks Report',
+              period: reportPeriod,
+              downloadUrl: url,
+              rowCount: file.rowCount,
+            });
+          },
+        );
 
-      const workbook = new ExcelJS.Workbook();
-      workbook.creator = 'Velo';
-
-      const rows: TaskRow[] = tasks.map((t) => ({
-        title: t.title,
-        status: t.status,
-        priority: t.priority,
-        assigneeName: t.assignee?.name ?? 'Unassigned',
-        dueDate: t.dueDate ? t.dueDate.toLocaleDateString() : '—',
-        tags: t.tags.join(', '),
-        commentsCount: t._count.comments,
-        createdAt: t.createdAt.toLocaleDateString(),
-      }));
-
-      buildTasksSheet(workbook, 'Tasks This Week', rows);
-      addSummarySheet(workbook, {
-        total: tasks.length,
-        done: tasks.filter((t) => t.status === TaskStatus.DONE).length,
-        inProgress: tasks.filter((t) => t.status === 'IN_PROGRESS').length,
-        overdue: tasks.filter(
-          (t) => t.dueDate && t.dueDate < new Date() && t.status !== TaskStatus.DONE,
-        ).length,
-        period: `Week of ${weekAgo.toLocaleDateString()} – ${new Date().toLocaleDateString()}`,
-      });
-
-      await job.updateProgress(70);
-
-      const buffer = await workbookToBuffer(workbook);
-
-      await markDispatched();
-      const { downloadUrl } = await this.uploadAndNotify(
-        buffer,
-        filename,
-        'velo/reports/weekly',
-        async (url) => {
-          await this.mailer.sendReportEmail({
-            to: ownerEmail,
-            name: ownerName,
-            orgName,
-            reportType: 'Weekly Tasks Report',
-            period: reportPeriod,
-            downloadUrl: url,
-            rowCount: tasks.length,
-          });
-        },
-      );
-
-      return {
-        downloadUrl,
-        filename,
-        rowCount: tasks.length,
-      };
+        return {
+          downloadUrl,
+          filename,
+          rowCount: file.rowCount,
+        };
+      } finally {
+        await removeTempFile(file.path);
+      }
     });
   }
 
@@ -240,24 +264,8 @@ export class ExportProcessor extends WorkerHost {
     const filename = `projects-report-${sanitizeFilename(orgName)}-${job.id}.xlsx`;
 
     return this.runGuarded(job, this.reportKeys(job, orgId, period), async (markDispatched) => {
-      const projects = await this.prisma.project.findMany({
-        where: { team: { orgId }, deletedAt: null },
-        include: {
-          _count: {
-            select: {
-              tasks: { where: { deletedAt: null } },
-              members: true,
-            },
-          },
-          tasks: {
-            where: { deletedAt: null },
-            select: { status: true, dueDate: true },
-          },
-        },
-      });
-
-      await job.updateProgress(40);
-
+      // One row per project, so the workbook itself stays small; the task counts are
+      // aggregated per batch instead of loading every task of every project.
       const workbook = new ExcelJS.Workbook();
       workbook.creator = 'Velo';
       const sheet = workbook.addWorksheet('Projects');
@@ -277,26 +285,76 @@ export class ExportProcessor extends WorkerHost {
       sheet.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF2D3748' } };
       sheet.views = [{ state: 'frozen', ySplit: 1 }];
 
-      projects.forEach((p) => {
-        const total = p.tasks.length;
-        const done = p.tasks.filter((t) => t.status === TaskStatus.DONE).length;
-        const inProg = p.tasks.filter((t) => t.status === 'IN_PROGRESS').length;
-        const overdue = p.tasks.filter(
-          (t) => t.dueDate && t.dueDate < now && t.status !== TaskStatus.DONE,
-        ).length;
-        const pct = total > 0 ? `${Math.round((done / total) * 100)}%` : 'N/A';
+      const limit = resolveExportRowLimit();
+      let projects = 0;
 
-        sheet.addRow({
-          name: p.name,
-          status: p.status,
-          totalTasks: total,
-          doneTasks: done,
-          inProgress: inProg,
-          overdue,
-          completion: pct,
-          members: p._count.members,
-        });
+      const batches = readInBatches<ProjectExportRow>({
+        batchSize: EXPORT_BATCH_SIZE,
+        limit,
+        cursorOf: (project: ProjectExportRow) => ({ at: project.createdAt, id: project.id }),
+        fetchBatch: (cursor, take) =>
+          this.prisma.project.findMany({
+            where: keysetWhere({ team: { orgId }, deletedAt: null }, 'createdAt', cursor),
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+            take,
+            select: PROJECT_EXPORT_SELECT,
+          }),
       });
+
+      for await (const batch of batches) {
+        const ids = batch.map((project) => project.id);
+        // Both counts come from one snapshot: read separately, a task created between
+        // them could be overdue without being counted as a task, and the row would
+        // report more overdue work than total work.
+        const [statusCounts, overdueCounts] = await this.prisma.$transaction(
+          [
+            this.prisma.task.groupBy({
+              by: ['projectId', 'status'],
+              where: { projectId: { in: ids }, deletedAt: null },
+              _count: { _all: true },
+            }),
+            this.prisma.task.groupBy({
+              by: ['projectId'],
+              where: {
+                projectId: { in: ids },
+                deletedAt: null,
+                dueDate: { lt: now },
+                status: { not: TaskStatus.DONE },
+              },
+              _count: { _all: true },
+            }),
+          ],
+          { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+        );
+
+        const byStatus = new Map<string, Map<TaskStatus, number>>();
+        for (const row of statusCounts) {
+          const counts = byStatus.get(row.projectId) ?? new Map<TaskStatus, number>();
+          counts.set(row.status, row._count?._all ?? 0);
+          byStatus.set(row.projectId, counts);
+        }
+        const overdueByProject = new Map(
+          overdueCounts.map((row) => [row.projectId, row._count?._all ?? 0]),
+        );
+
+        for (const project of batch) {
+          const counts = byStatus.get(project.id);
+          const total = counts ? [...counts.values()].reduce((sum, n) => sum + n, 0) : 0;
+          const done = counts?.get(TaskStatus.DONE) ?? 0;
+
+          sheet.addRow({
+            name: project.name,
+            status: project.status,
+            totalTasks: total,
+            doneTasks: done,
+            inProgress: counts?.get(TaskStatus.IN_PROGRESS) ?? 0,
+            overdue: overdueByProject.get(project.id) ?? 0,
+            completion: total > 0 ? `${Math.round((done / total) * 100)}%` : 'N/A',
+            members: project._count.members,
+          });
+          projects += 1;
+        }
+      }
 
       await job.updateProgress(70);
 
@@ -315,7 +373,7 @@ export class ExportProcessor extends WorkerHost {
             reportType: 'Bi-Weekly Projects Report',
             period: `${now.toLocaleDateString()}`,
             downloadUrl: url,
-            rowCount: projects.length,
+            rowCount: projects,
           });
         },
       );
@@ -323,7 +381,7 @@ export class ExportProcessor extends WorkerHost {
       return {
         downloadUrl,
         filename,
-        rowCount: projects.length,
+        rowCount: projects,
       };
     });
   }
@@ -339,17 +397,9 @@ export class ExportProcessor extends WorkerHost {
     const filename = `monthly-org-report-${sanitizeFilename(orgName)}-${job.id}.xlsx`;
 
     return this.runGuarded(job, this.reportKeys(job, orgId, period), async (markDispatched) => {
-      const [members, projects] = await this.prisma.$transaction([
-        this.prisma.orgMember.findMany({
-          where: { orgId },
-          select: {
-            role: true,
-            joinedAt: true,
-            user: { select: { name: true, email: true } },
-          },
-        }),
-        this.prisma.project.count({ where: { team: { orgId }, deletedAt: null } }),
-      ]);
+      const projects = await this.prisma.project.count({
+        where: { team: { orgId }, deletedAt: null },
+      });
 
       const taskStats = await this.prisma.task.groupBy({
         by: ['status'],
@@ -372,7 +422,9 @@ export class ExportProcessor extends WorkerHost {
       const summaryRows: [string, string | number][] = [
         ['Organization', orgName],
         ['Report Period', `${monthAgo.toLocaleDateString()} – ${new Date().toLocaleDateString()}`],
-        ['Total Members', members.length],
+        // Filled from the roster rows once they are written, so the summary cannot
+        // disagree with the sheet under it.
+        ['Total Members', 0],
         ['Active Projects', projects],
         ['Total Tasks', totalTasks],
         ['Tasks Done', statusMap['DONE'] ?? 0],
@@ -383,9 +435,11 @@ export class ExportProcessor extends WorkerHost {
         ],
       ];
 
+      let membersCell: ExcelJS.Cell | undefined;
       summaryRows.forEach(([label, value]) => {
         const row = summarySheet.addRow([label, value]);
         row.getCell(1).font = { bold: true };
+        if (label === 'Total Members') membersCell = row.getCell(2);
       });
 
       const membersSheet = workbook.addWorksheet('Members');
@@ -402,14 +456,37 @@ export class ExportProcessor extends WorkerHost {
         fgColor: { argb: 'FF2D3748' },
       };
 
-      members.forEach((m) => {
-        membersSheet.addRow({
-          name: m.user.name,
-          email: m.user.email,
-          role: m.role,
-          joinedAt: m.joinedAt.toLocaleDateString(),
-        });
+      // Members are read in batches too: an organization's roster is unbounded in the
+      // same way a task list is, and the summary above already has the count it needs.
+      const limit = resolveExportRowLimit();
+      let members = 0;
+
+      const batches = readInBatches<MemberExportRow>({
+        batchSize: EXPORT_BATCH_SIZE,
+        limit,
+        cursorOf: (member: MemberExportRow) => ({ at: member.joinedAt, id: member.id }),
+        fetchBatch: (cursor, take) =>
+          this.prisma.orgMember.findMany({
+            where: keysetWhere({ orgId }, 'joinedAt', cursor),
+            orderBy: [{ joinedAt: 'desc' }, { id: 'desc' }],
+            take,
+            select: MEMBER_EXPORT_SELECT,
+          }),
       });
+
+      for await (const batch of batches) {
+        for (const member of batch) {
+          membersSheet.addRow({
+            name: member.user.name,
+            email: member.user.email,
+            role: member.role,
+            joinedAt: member.joinedAt.toLocaleDateString(),
+          });
+          members += 1;
+        }
+      }
+
+      if (membersCell) membersCell.value = members;
 
       await job.updateProgress(70);
 
@@ -428,7 +505,7 @@ export class ExportProcessor extends WorkerHost {
             reportType: 'Monthly Organization Report',
             period: `${monthAgo.toLocaleDateString()} – ${new Date().toLocaleDateString()}`,
             downloadUrl: url,
-            rowCount: members.length,
+            rowCount: members,
           });
         },
       );
@@ -436,9 +513,113 @@ export class ExportProcessor extends WorkerHost {
       return {
         downloadUrl,
         filename,
-        rowCount: members.length,
+        rowCount: members,
       };
     });
+  }
+
+  /**
+   * Streams one task-list workbook to a temp file, reading its rows in bounded batches.
+   *
+   * Nothing survives between batches except the four counters the summary needs, so
+   * peak memory is one batch of rows plus the writer's zip buffers rather than the whole
+   * export. The file is what gets uploaded, and the caller removes it.
+   *
+   * A read that passes the row limit throws `ExportRowLimitExceededError`, which the
+   * caller turns into a permanent failure: nothing was dispatched, so the claim is
+   * released and the temp file is removed.
+   */
+  private async writeTaskWorkbook(
+    options: TaskWorkbookOptions,
+  ): Promise<{ path: string; rowCount: number }> {
+    const limit = resolveExportRowLimit();
+    const path = exportTempPath(options.filename);
+    const { workbook, stream, failure } = createStreamingWorkbook(path);
+    const now = new Date();
+    const totals: TaskTotals = { total: 0, done: 0, inProgress: 0, overdue: 0 };
+
+    // Set when the write side fails. The paging loop asks before every read, so a
+    // failed export stops instead of reading rows it can no longer write.
+    let cancelled = false;
+
+    const batches = readInBatches<TaskExportRow>({
+      batchSize: EXPORT_BATCH_SIZE,
+      limit,
+      isCancelled: () => cancelled,
+      cursorOf: (task: TaskExportRow) => ({ at: task[options.orderColumn], id: task.id }),
+      fetchBatch: (cursor, take) =>
+        this.prisma.task.findMany({
+          where: keysetWhere(options.where, options.orderColumn, cursor),
+          orderBy: [{ [options.orderColumn]: 'desc' }, { id: 'desc' }],
+          take,
+          select: TASK_EXPORT_SELECT,
+        }),
+    });
+
+    const work = (async () => {
+      await streamTasksSheet(workbook, options.sheetName, this.taskRows(batches, totals, now));
+      if (cancelled) return;
+
+      streamSummarySheet(workbook, { ...totals, period: options.period });
+      if (cancelled) return;
+
+      await workbook.commit();
+      await finished(stream);
+    })();
+
+    // The file's failure can win the race and leave `work` running. When it then fails
+    // on the destroyed stream that rejection would belong to nobody, and an unhandled
+    // rejection takes the whole process down, so it is observed here.
+    work.catch(() => undefined);
+
+    try {
+      await Promise.race([work, failure]);
+    } catch (err) {
+      cancelled = true;
+      // Nothing is committed on the way out. Destroying the stream closes the file
+      // handle, and committing a writer whose stream has failed can never settle —
+      // ExcelJS waits for a `finish` that will not come — while a second finalize on an
+      // archive that is already finalizing leaves a rejection ExcelJS discards. Either
+      // one would hang or leak the job while it still holds its claim.
+      stream.destroy();
+      await removeTempFile(path);
+      throw err;
+    }
+
+    // Progress is reported while this method still owns the file: a rejected update
+    // must not skip the caller's cleanup with the file already written.
+    await this.reportProgress(options.job, options.progress);
+
+    return { path, rowCount: totals.total };
+  }
+
+  /** Maps a batch of tasks to sheet rows, counting what the summary reports. */
+  private async *taskRows(
+    batches: AsyncIterable<TaskExportRow[]>,
+    totals: TaskTotals,
+    now: Date,
+  ): AsyncIterable<TaskRow[]> {
+    for await (const batch of batches) {
+      for (const task of batch) {
+        totals.total += 1;
+        if (task.status === TaskStatus.DONE) totals.done += 1;
+        if (task.status === TaskStatus.IN_PROGRESS) totals.inProgress += 1;
+        if (task.dueDate && task.dueDate < now && task.status !== TaskStatus.DONE) {
+          totals.overdue += 1;
+        }
+      }
+
+      yield batch.map((task) => ({
+        title: task.title,
+        status: task.status,
+        priority: task.priority,
+        assigneeName: task.assignee?.name ?? 'Unassigned',
+        dueDate: task.dueDate ? task.dueDate.toLocaleDateString() : '—',
+        tags: task.tags.join(', '),
+        commentsCount: task._count.comments,
+        createdAt: task.createdAt.toLocaleDateString(),
+      }));
+    }
   }
 
   /**
@@ -503,15 +684,19 @@ export class ExportProcessor extends WorkerHost {
         dispatched = true;
       });
     } catch (err: unknown) {
+      // An export that is too large to build is not retryable: the same rows come back.
+      const failure =
+        err instanceof ExportRowLimitExceededError ? permanentJobError(err.message) : err;
+
       if (!dispatched) {
         const released = await this.claims.release(acquisition.acquired, token);
-        if (!released) throw leaseLostError(acquisition.acquired, err);
+        if (!released) throw leaseLostError(acquisition.acquired, failure);
         this.logger.warn(
-          `Export failed before dispatch (${describe(err)}); claim released so the retry redoes it`,
+          `Export failed before dispatch (${describe(failure)}); claim released so the retry redoes it`,
         );
-        throw err;
+        throw failure;
       }
-      return await this.claims.fail(acquisition.acquired, token, err);
+      return await this.claims.fail(acquisition.acquired, token, failure);
     }
 
     // The workbook exists, so its URL is persisted before anything else that can
@@ -555,23 +740,43 @@ export class ExportProcessor extends WorkerHost {
     }
   }
 
+  /** Uploads a workbook file and hands its URL to the report's email. */
   private async uploadAndNotify(
-    buffer: Buffer,
+    file: string | Buffer,
     filename: string,
     folder: string,
     emailFn: (downloadUrl: string) => Promise<void>,
   ): Promise<{ downloadUrl: string; filename: string }> {
-    const result = await this.cloudinary.uploadBuffer(
-      buffer,
-      filename,
-      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      folder,
-    );
+    const result =
+      typeof file === 'string'
+        ? await this.cloudinary.uploadFile(file, filename, EXPORT_WORKBOOK_MIME, folder)
+        : await this.cloudinary.uploadBuffer(file, filename, EXPORT_WORKBOOK_MIME, folder);
 
     await emailFn(result.secureUrl);
 
     return { downloadUrl: result.secureUrl, filename };
   }
+}
+
+/**
+ * The keyset predicate for a page after `cursor`, in the same descending order the
+ * query is ordered by. A null cursor is the first page, which needs no predicate.
+ */
+function keysetWhere<TWhere>(where: TWhere, column: string, cursor: BatchCursor | null): TWhere {
+  if (!cursor) return where;
+
+  return {
+    AND: [
+      where,
+      {
+        OR: [{ [column]: { lt: cursor.at } }, { [column]: cursor.at, id: { lt: cursor.id } }],
+      },
+    ],
+  } as TWhere;
+}
+
+async function removeTempFile(path: string): Promise<void> {
+  await unlink(path).catch(() => undefined);
 }
 
 function describe(err: unknown): string {
