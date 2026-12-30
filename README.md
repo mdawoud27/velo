@@ -17,7 +17,19 @@ A multi-tenant project management API for organizations, teams, projects, and ta
 
 ## Architecture
 
-See [Architecture and verified baseline](./docs/arch-docs.md) for the current runtime architecture, request path, tenant boundary, production entrypoint decision, and local verification results.
+See [Architecture and verified baseline](./docs/arch-docs.md) for the current runtime architecture, request path, tenant boundary, production entrypoint decision, and local verification results. The numbers behind the performance and capacity decisions are in [Milestone 4: what was measured](./docs/milestone-4-decisions.md).
+
+## System boundaries
+
+What the running process talks to, and where each boundary ends. Every row is the shipped behaviour; the diagrams and the reasoning behind each choice are in [`docs/arch-docs.md`](./docs/arch-docs.md).
+
+| Boundary | What runs | What it means for a deployment |
+| --- | --- | --- |
+| Database | PostgreSQL through Prisma and `@prisma/adapter-pg`, over one `pg.Pool` with the driver's default maximum of 10 connections. No row-level security. | Tenant isolation is the service checks, not the database: a query written outside them is not constrained. A connection is the unit of concurrency, so the eleventh concurrent query waits for the pool. |
+| Cache | Redis, consulted only by handlers decorated `@Cache`. The key is `cache:{userId}:{orgId or no-org}:{METHOD}:{url}` and the TTL is 15 to 60 seconds depending on the handler; entries are invalidated by tag. | A cached response belongs to one user in one organization. A miss reads PostgreSQL; a non-GET handler never caches. |
+| Queues | BullMQ on the same Redis: `email-queue` (3 attempts, exponential backoff from 5s), `export-queue` (2 attempts, from 10s) and `realtime-eviction` (3 attempts, from 2s), each with bounded retention. The processors run inside the API process. | An export competes with HTTP traffic for one process's heap, which is why one export is capped at 200,000 rows rather than left to the row count it is asked for. |
+| Realtime | Socket.IO with the Redis adapter. Rooms `org:`, `team:` and `project:` after a membership check, and `user:{id}` for notifications. | Delivery is fire-and-forget: no acknowledgement, no replay, and a socket that is disconnected when an event is published does not receive it. |
+| External services | Stripe, Cloudinary, SMTP and Groq, each called from its own module. | A deployment without credentials still serves every route that does not reach them; the export worker needs a live Cloudinary account to finish an export. |
 
 ## Features
 

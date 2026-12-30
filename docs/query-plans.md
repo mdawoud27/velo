@@ -12,7 +12,7 @@ What the list endpoints actually ask PostgreSQL for, what those queries cost at 
 | Latency      | Execution time from the plan; client latency (round trip included) recorded separately                 |
 | Reproducible | Yes. Appendix A rebuilds the dataset, Appendix B holds the exact SQL and the captured plans             |
 
-The dataset is **not** the one issue 329 is meant to produce; 329 has not run yet. It is the generator in Appendix A, built to give one tenant a realistic amount of history and two more tenants as cross-tenant noise:
+The dataset is not the one the load baseline uses: [`load-baseline.md`](./load-baseline.md) seeds 40 projects and 20,000 tasks, far too small to choose a plan at the volume below. The two datasets are separate on purpose, and no figure is comparable across the two pages. This one is the generator in Appendix A, built to give one tenant a realistic amount of history and two more tenants as cross-tenant noise:
 
 | Table        | Rows    | Notes                                                     |
 | ------------ | ------- | --------------------------------------------------------- |

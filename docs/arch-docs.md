@@ -232,6 +232,8 @@ Recorded on 2026-12-27, before the adapter and tenant changes:
 | Production startup and `/health` with local PostgreSQL and Redis | Passed; Nest started and health returned HTTP 200 with both dependencies up |
 | Runtime performance | Not measured |
 
+Runtime performance was measured later, on 2026-12-30: [`load-baseline.md`](./load-baseline.md) records the load profile's two runs, and [`milestone-4-decisions.md`](./milestone-4-decisions.md) records the query and export measurements with the decisions they supported. Production numbers of any kind are still not measured.
+
 ## Decision: guard queued side effects with a durable, leased claim
 
 ### Context
