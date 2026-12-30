@@ -11,6 +11,8 @@ import { createTeam } from './support/factories/team.factory';
 import { createProject } from './support/factories/project.factory';
 import { createTask } from './support/factories/task.factory';
 import { getAuthHeader } from './support/auth.helper';
+import { ActivityService } from 'src/activity/activity.service';
+import { LoggerService } from 'src/logger/logger.service';
 
 /**
  * The filtering and ordering semantics behind the indexes in docs/query-plans.md.
@@ -229,8 +231,11 @@ describe('Query filter and ordering semantics (e2e)', () => {
   });
 
   describe('activity list', () => {
-    // ActivityService is stubbed in the e2e app (it logs on every request), so the
-    // list is exercised against the database with the predicate the service builds.
+    // ActivityService is stubbed in the e2e app because it logs on every request, so
+    // the list is exercised through a real instance built on the same PrismaService.
+    const activity = () =>
+      new ActivityService(prisma, { error: jest.fn() } as unknown as LoggerService);
+
     async function seedActivity() {
       const { user, org } = await setup();
       const otherUser = await createUser(prisma);
@@ -268,41 +273,48 @@ describe('Query filter and ordering semantics (e2e)', () => {
     }
 
     it('scopes to the org and returns newest first', async () => {
-      const { org } = await seedActivity();
+      const { user, org } = await seedActivity();
 
-      const where = { orgId: org.id };
-      const rows = await prisma.activityLog.findMany({
-        where,
-        skip: 0,
-        take: 3,
-        orderBy: { createdAt: 'desc' },
+      const result = await activity().listActivityLogs({
+        page: 1,
+        limit: 3,
+        orgId: org.id,
+        requesterId: user.id,
       });
-      const total = await prisma.activityLog.count({ where });
 
-      expect(rows.map((r) => r.action)).toEqual(['other project', 'newest', 'middle']);
-      expect(total).toBe(4);
+      expect(result.data.map((row) => row.action)).toEqual(['other project', 'newest', 'middle']);
+      expect(result.meta).toMatchObject({
+        total: 4,
+        page: 1,
+        limit: 3,
+        totalPages: 2,
+        hasNextPage: true,
+        hasPreviousPage: false,
+      });
     });
 
     it('narrows to a project and pages without repeating a row', async () => {
-      const { org, project } = await seedActivity();
+      const { user, org, project } = await seedActivity();
 
-      const where = { orgId: org.id, projectId: project.id };
-      const first = await prisma.activityLog.findMany({
-        where,
-        skip: 0,
-        take: 2,
-        orderBy: { createdAt: 'desc' },
+      const first = await activity().listActivityLogs({
+        page: 1,
+        limit: 2,
+        orgId: org.id,
+        projectId: project.id,
+        requesterId: user.id,
       });
-      const second = await prisma.activityLog.findMany({
-        where,
-        skip: 2,
-        take: 2,
-        orderBy: { createdAt: 'desc' },
+      const second = await activity().listActivityLogs({
+        page: 2,
+        limit: 2,
+        orgId: org.id,
+        projectId: project.id,
+        requesterId: user.id,
       });
 
-      expect(first.map((r) => r.action)).toEqual(['newest', 'middle']);
-      expect(second.map((r) => r.action)).toEqual(['oldest']);
-      expect(await prisma.activityLog.count({ where })).toBe(3);
+      expect(first.data.map((row) => row.action)).toEqual(['newest', 'middle']);
+      expect(first.meta).toMatchObject({ total: 3, totalPages: 2, hasNextPage: true });
+      expect(second.data.map((row) => row.action)).toEqual(['oldest']);
+      expect(second.meta.hasNextPage).toBe(false);
     });
   });
 
