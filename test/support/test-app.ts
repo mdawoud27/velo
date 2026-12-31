@@ -145,7 +145,7 @@ export async function createTestApp(
   );
 
   app.setGlobalPrefix('api/v1', {
-    exclude: ['', 'health'],
+    exclude: ['', 'health', 'health/live'],
   });
 
   app.useGlobalPipes(

@@ -22,4 +22,12 @@ describe('HealthController (e2e)', () => {
     expect(res.body.data.info.prisma.status).toBe('up');
     expect(res.body.data.info.redis.status).toBe('up');
   });
+
+  it('GET /health/live - answers without a dependency check', async () => {
+    const res = await request(app.getHttpServer()).get('/health/live').expect(200);
+
+    expect(res.body.success).toBe(true);
+    expect(res.body.data.status).toBe('ok');
+    expect(res.body.data).not.toHaveProperty('info');
+  });
 });
