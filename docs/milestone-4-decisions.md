@@ -161,7 +161,9 @@ the next request after Redis returned was 200. The mechanism is in
 ping passes a 5000 ms timeout and the Redis ping passes none, and in
 [`src/health/redis.health.ts`](../src/health/redis.health.ts), which awaits the client's own
 `ping()`. A readiness probe that waits on the client's reconnect cannot drain an unhealthy
-instance. That is a separate change, not part of this milestone.
+instance. That is a separate change, not part of this milestone. It was made afterwards:
+`/health` now fails fast when Redis is not ready, a dependency-free `/health/live` exists, and
+the note under "Dependency availability" in [the load baseline](load-baseline.md) records it.
 
 ## Dependency on issue 329
 

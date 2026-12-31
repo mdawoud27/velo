@@ -43,6 +43,21 @@ describe('HealthController', () => {
     expect(redis.pingCheck).toHaveBeenCalledWith('redis');
   });
 
+  it('answers liveness without touching either dependency', () => {
+    const health = makeHealthService({ status: 'ok' });
+    const db = makeDbIndicator();
+    const redis = makeRedisIndicator();
+    const controller = new HealthController(health, db, {} as any, redis);
+
+    const result = controller.live();
+
+    expect(result.status).toBe('ok');
+    expect(result.version).toBeDefined();
+    expect(health.check).not.toHaveBeenCalled();
+    expect(db.pingCheck).not.toHaveBeenCalled();
+    expect(redis.pingCheck).not.toHaveBeenCalled();
+  });
+
   it('re-throws ServiceUnavailableException with version attached when health check fails', async () => {
     const errorBody = { status: 'error', error: { redis: { status: 'down' } } };
     const health = makeHealthService(errorBody, true);

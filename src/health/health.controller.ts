@@ -23,12 +23,17 @@ export class HealthController {
 
   @Public()
   @SkipThrottle()
+  @Get('live')
+  live() {
+    return { status: 'ok', version: this.readVersion() };
+  }
+
+  @Public()
+  @SkipThrottle()
   @Get()
   @HealthCheck()
   async check() {
-    const { version } = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf8')) as {
-      version: string;
-    };
+    const version = this.readVersion();
     try {
       const result = await this.health.check([
         () => this.db.pingCheck('prisma', this.prisma, { timeout: 5000 }),
@@ -42,5 +47,12 @@ export class HealthController {
       }
       throw error;
     }
+  }
+
+  private readVersion(): string {
+    const { version } = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf8')) as {
+      version: string;
+    };
+    return version;
   }
 }

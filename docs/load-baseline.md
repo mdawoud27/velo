@@ -106,3 +106,10 @@ This is the one thing in this baseline worth acting on separately: the health ch
 Redis ping waits on the client's reconnect instead of bounding itself, which is the
 difference between a load balancer draining an unhealthy instance and it holding traffic
 on one that cannot serve.
+
+**Fixed after this baseline.** [`src/health/redis.health.ts`](../src/health/redis.health.ts) no
+longer issues the ping while the client is not `ready`, and bounds it at 2s when it is, so
+`GET /health` answers 503 in about two seconds instead of staying open. A new `GET /health/live`
+answers without touching Postgres or Redis, so a liveness probe can tell a dead process from a
+dependency outage. `GET /health` keeps its body shape and stays the readiness probe, which is
+what the compose health check and the platform probe point at.
