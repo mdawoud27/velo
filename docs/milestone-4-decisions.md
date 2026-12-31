@@ -42,10 +42,10 @@ flowchart LR
 | ---------------------------------- | ---------------------------------- | -------------------------------------------------------------------------------------------------------- |
 | Guards and throttler               | Load baseline                      | 8.9 requests per second sustained; each virtual user presents its own client identity, so the 100 per minute limit does not shape the run |
 | Cache lookup in Redis              | Load baseline sampler              | PING p50 0.38 ms, p95 1.13 ms, max 2.42 ms                                                               |
-| Service to PostgreSQL, read        | Query plans, load baseline         | Project list and board are served from the 30s cache in the load run, so their numbers are the Redis path; the plan measurements are the uncached database path |
+| Service to PostgreSQL, read        | Query plans, load baseline         | Project list is cached for 30s under the team tag, which nothing in the run invalidates, so its figures are mostly cache hits with a database read on the first fetch and at each expiry. The board is tagged by project and every task update invalidates that tag, so its figures mix hits with reads. The split was not measured for either; the plan measurements are the uncached database path |
 | Service to PostgreSQL, write       | Load baseline                      | Task update p95 56.5 ms and 44.9 ms, the slowest of the four endpoints                                   |
 | Connection pool                    | Load baseline sampler              | At most 1 connection active and 6 of 10 open; pool waits are not measured                                 |
-| export-queue to processor          | Load baseline sampler              | Depth never above one active job and no waiting job; a job never waited to start                          |
+| export-queue to processor          | Load baseline sampler              | Depth never above one active job, and no waiting job in any once-per-second sample; a job picked up between samples would not be seen |
 | Export processor memory            | Export memory probe, load baseline | Probe: 99.8 MB at 10,000 rows, 193.0 MB at 200,000. In the API process during the run: 317.0 MB before, 334.6 MB peak |
 | Processor to Cloudinary            | Not measured end to end            | Every export in the load run failed at the upload, no account configured                                  |
 
@@ -69,15 +69,16 @@ gain is not a property of one dataset size. The three indexes are
 `Task_projectId_idx` and `ActivityLog_projectId_idx`, are dropped in the same migration.
 
 What the index does not fix, and this decision does not pretend otherwise: the total count
-for `meta.total` still visits every matching row, 82.63 ms before and after at 320,000 rows
-and 712.05 ms at 3,020,000. That needs a different count strategy, which is a code change
-outside milestone 4.
+for `meta.total` still visits every matching row. It measured 86.27 ms before and 82.63 ms
+after at 320,000 rows, and 673.57 ms before against 712.05 ms after at 3,020,000: the index
+leaves the count where it was, and at the larger size it is slightly worse. That needs a
+different count strategy, which is a code change outside milestone 4.
 
 Four candidates were measured and left out, each with its number in
 [`query-plans.md`](./query-plans.md), including a GIN index on `tags` that measured slower than
 the plan it would have served (3.96 ms against 0.58 ms).
 
-## Decision: read exports in keyset batches, stream the workbook, cap rows at 200,000
+## Decision: bound the task workbooks with keyset batches, a streaming write and a row cap
 
 The export processor runs inside the API process, so its peak memory comes out of the heap
 that serves requests. The before path read every row at once, built the workbook in memory
@@ -102,6 +103,14 @@ The limit is enforced, not documented: an export past it fails permanently with
 and nothing is uploaded. The budget itself is an assumption, because the repository
 declares no memory limit for the process, and `EXPORT_MAX_ROWS` overrides the row limit per
 deployment.
+
+This bounds the two task workbooks, the on-demand project export and the weekly tasks
+report, which are the paths whose size follows the row count. The two scheduled summaries,
+the biweekly projects report and the monthly org report, still build one in-memory
+`ExcelJS.Workbook` and serialize it to a buffer, because they hold a row per project or per
+member rather than a row per task. All four page their reads in keyset batches and all four
+take the same row limit, so batching and the cap cover every export; the streaming write is
+the part that covers the task workbooks only.
 
 ## Decision: make the load run fail instead of report
 
@@ -137,7 +146,7 @@ dropped iterations, with every p95 under its bound.
 | Export memory including driver buffers            | The probe generates rows in process instead of reading them                              | Export memory            |
 | Concurrent exports                                | One measurement per process, so the figures are per export                              | Export memory            |
 | 10x load                                          | One vCPU and 2 GB; the run shows a sustainable rate, not a ceiling                       | Load baseline            |
-| Cold-cache read latency for list and board        | Both are cached for 30s, so the load run measured the Redis path                        | Load baseline            |
+| Cache hit rate, and cold-cache latency            | Both are cached for 30s and both still read PostgreSQL on a miss, and task updates invalidate the board's project tag, so neither figure is pure. The split was not measured | Load baseline            |
 | Title search                                      | Unanchored `ILIKE`, needs `pg_trgm`; not measured, so no index was added                 | Query plans              |
 | Board ordering cost at a larger board             | The sort happens in memory and no index removes it while the query has no `LIMIT`         | Query plans              |
 | Plan choice for a tenant holding a small share    | The dataset gives one tenant 94% of the rows; the ratios travel, the milliseconds do not | Query plans              |
@@ -180,7 +189,8 @@ baseline does not confirm that gain end to end; the plans do.
 | Request-path and tenant-boundary diagrams              | Read against `src/main.ts`, `src/app.module.ts`, `src/cache/interceptors/cache.interceptor.ts`, `src/cache/utils/cache.utils.ts`, `src/projects/projects.controller.ts`, `src/realtime/realtime.gateway.ts`, `src/queue/queue.module.ts`, `src/prisma/prisma.service.ts` and `src/health/health.controller.ts`. No change was needed |
 | The health finding's mechanism                         | Confirmed in the two health files named above: a 5000 ms timeout on the Prisma ping, none on the Redis ping, and an awaited client `ping()`                                                                                   |
 | Indexes named above                                    | Present in `prisma/schema.prisma` and `prisma/migrations/20261229203000_add_query_plan_indexes/migration.sql`; both dropped indexes are absent from the schema                                                                |
-| Markdown formatting                                    | Not machine-checked: `.prettierignore` excludes `*.md`, so `format:check` does not cover these files. Fenced blocks and table columns were checked mechanically and the page was read back                                   |
-| GitHub rendering of the new diagram                    | Not checked in a browser, because the change is not pushed                                                                                                                                                                    |
+| Markdown formatting                                    | The repository checks nothing on markdown: `.prettierignore` excludes `*.md`, so `format:check` does not cover these files, and no workflow reads them. Fenced blocks, table column counts and relative links were checked by script, and the page was parsed as GitHub-flavoured markdown to confirm every table becomes a table |
+| GitHub rendering                                       | Read from GitHub's own rendering of the pushed head `38f9c02`: six tables render as tables, and the diagram is recognised as a mermaid block with the raw code kept in a `pre lang="mermaid"` inside GitHub's render container. The corrections in this patch change text, not structure |
+| The six review findings                                | Each checked against the code at head before correcting it: the count pair against `query-plans.md`, the sampler interval in `load/sample.mjs`, `EXPORT_MAX_ROWS` in `export-batching.ts`, the projects report in `export.processor.ts`, `REQUIRED_CONFIG_KEYS` and `validateConfig`, and the board's project tag against `invalidateProjectCache`. Two of them were also wrong in `load-baseline.md` and are corrected there |
 
 No source or test file changed with this note.
