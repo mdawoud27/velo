@@ -12,6 +12,8 @@
 | [`arch-docs.md`](./arch-docs.md)     | Runtime architecture, request-path and tenant-boundary diagrams, the room model, the adapter, tenant, claim, outbox and cron lock decisions, and the verified baseline   |
 | [`query-plans.md`](./query-plans.md) | The query shapes the list endpoints send, what they cost at a documented data volume, the indexes that evidence justified, and the ones it did not |
 | [`export-memory.md`](./export-memory.md) | What the Excel exports cost the worker before and after issue 328, the row limit derived from that measurement, and the probe that reproduces it |
+| [`load-baseline.md`](./load-baseline.md) | The local load and dependency baseline from issue 329: environment, dataset, the gated k6 profile, two runs of its results, and the metrics this build cannot report |
+| [`milestone-4-decisions.md`](./milestone-4-decisions.md) | The milestone 4 record: what each of the three measurements was taken with, the decision it produced with before and after evidence, and everything left marked not measured |
 
 ## System Overview
 

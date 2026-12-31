@@ -67,7 +67,7 @@ Sampled once a second for the 139s that covered the first pair of runs, at the s
 | Redis latency (PING round trip) | p50 0.38 ms, p95 1.13 ms, max 2.42 ms |
 | DB connections in use (active / total) | max 1 active, max 6 total, pool max 10 |
 | Export queue depth | max waiting 0, max active 1 |
-| Export queue age (enqueue → start) | never above 0: no job waited |
+| Export queue age (enqueue → start) | never above 0 in any sample: no job was seen waiting |
 | API process RSS (also the export worker) | 317.0 MB before the runs, 334.6 MB peak |
 
 Export jobs: 31 enqueued, and the failed count reached 20 by the end of sampling. Every
@@ -86,9 +86,13 @@ attempts, so the queue drains as fast as it fills.
   memory during processing are.
 - **10x load.** Not attempted. This box has one vCPU and 2 GB; the run shows the profile
   is sustainable at 8.9 requests/second and says nothing about a ceiling.
-- **Cold-cache reads.** Project list and board are cached for 30s per team, so their
-  numbers are the Redis path. The database read path for those two endpoints was not
-  isolated; the uncached write path is the task update row.
+- **Cold-cache reads and the cache hit rate.** Project list is cached for 30s under the
+  team tag, which nothing in this run invalidates, so it is mostly the cache path: it still
+  reads PostgreSQL on the first fetch of each key and at each expiry inside the 60s run. The
+  board is cached for 30s under the project tag, and every task update in this run
+  invalidates that tag (`src/tasks/tasks.service.ts`), so the board figures mix cache hits
+  with database reads. The split was not measured for either endpoint, and the database
+  read path was not isolated; the uncached write path is the task update row.
 
 ## Dependency availability
 
