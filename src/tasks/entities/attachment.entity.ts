@@ -5,6 +5,7 @@ export class AttachmentEntity {
   filename: string;
   url: string;
   size: number;
+  mimeType: string | null;
   taskId: string;
   uploaderId: string;
   createdAt: Date;
@@ -14,6 +15,7 @@ export class AttachmentEntity {
     this.filename = attachment.filename;
     this.url = attachment.url;
     this.size = attachment.size;
+    this.mimeType = attachment.mimeType;
     this.taskId = attachment.taskId;
     this.uploaderId = attachment.uploaderId;
     this.createdAt = attachment.createdAt;

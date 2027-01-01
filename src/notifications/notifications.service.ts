@@ -1,7 +1,11 @@
 import { Injectable } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import { PaginatedPayload } from 'src/common/types';
+import { buildPaginationMeta } from 'src/common/utils';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { RealtimeGateway } from 'src/realtime/realtime.gateway';
-import { CreateNotificationDto } from './dtos';
+import { CreateNotificationDto, ListNotificationsDto } from './dtos';
+import { NotificationEntity } from './entities';
 
 @Injectable()
 export class NotificationsService {
@@ -20,6 +24,31 @@ export class NotificationsService {
     created.forEach((n) => {
       this.gateway.emitNotification(n.userId, n);
     });
+  }
+
+  async list(
+    userId: string,
+    dto: ListNotificationsDto,
+  ): Promise<PaginatedPayload<NotificationEntity>> {
+    const where: Prisma.NotificationWhereInput = {
+      userId,
+      ...(dto.isRead !== undefined && { isRead: dto.isRead }),
+    };
+
+    const [notifications, total] = await this.prisma.$transaction([
+      this.prisma.notification.findMany({
+        where,
+        skip: (dto.page - 1) * dto.limit,
+        take: dto.limit,
+        orderBy: { createdAt: 'desc' },
+      }),
+      this.prisma.notification.count({ where }),
+    ]);
+
+    return {
+      meta: buildPaginationMeta(total, dto.page, dto.limit),
+      data: notifications.map((notification) => new NotificationEntity(notification)),
+    };
   }
 
   async markAsRead(id: string, userId: string): Promise<void> {

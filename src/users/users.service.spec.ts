@@ -85,7 +85,6 @@ describe('UsersService', () => {
         bannedAt: null,
         deletedAt: null,
         notifPreferences: {},
-        stripeCustomerId: null,
         createdAt: new Date(),
         updatedAt: new Date(),
       };
