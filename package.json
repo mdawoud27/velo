@@ -7,8 +7,9 @@
   "license": "MIT",
   "scripts": {
     "build": "prisma generate && nest build",
-    "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\"",
-    "format:check": "prettier --check \"src/**/*.ts\" \"test/**/*.ts\"",
+    "clean": "rm -rf dist",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
     "start": "nest start",
     "start:dev": "nest start --watch",
     "start:debug": "nest start --debug --watch",
@@ -16,6 +17,7 @@
     "lint": "eslint \"{src,test}/**/*.ts\" --fix",
     "lint:check": "eslint \"{src,test}/**/*.ts\"",
     "typecheck": "tsc -p tsconfig.build.json --noEmit",
+    "test": "jest",
     "test:unit": "jest",
     "test:watch": "jest --watch",
     "test:cov": "jest --coverage",
@@ -23,9 +25,13 @@
     "test:e2e": "jest --config ./test/jest-e2e.json --runInBand",
     "prepare": "husky",
     "db:deploy": "prisma migrate deploy",
-    "db:create": "prisma migrate dev",
+    "db:migrate": "prisma migrate dev",
     "db:generate": "prisma generate",
-    "db:reset": "prisma migrate reset --force"
+    "db:reset": "prisma migrate reset --force",
+    "db:status": "prisma migrate status",
+    "db:studio": "prisma studio",
+    "db:validate": "prisma validate",
+    "db:drift": "prisma migrate diff --from-config-datasource --to-schema=prisma/schema.prisma --exit-code"
   },
   "dependencies": {
     "@nestjs-modules/mailer": "^4.0.0",

@@ -47,10 +47,13 @@ const scenario = (rate, exec, extra = {}) => ({
 });
 
 const scenarios = {};
-if (SCENARIO === 'all' || SCENARIO === 'list') scenarios.list = scenario(RATES.list, 'listProjects');
+if (SCENARIO === 'all' || SCENARIO === 'list')
+  scenarios.list = scenario(RATES.list, 'listProjects');
 if (SCENARIO === 'all' || SCENARIO === 'board') scenarios.board = scenario(RATES.board, 'board');
-if (SCENARIO === 'all' || SCENARIO === 'update') scenarios.update = scenario(RATES.update, 'updateTask');
-if (SCENARIO === 'all' || SCENARIO === 'export') scenarios.export = scenario(RATES.export, 'enqueueExport');
+if (SCENARIO === 'all' || SCENARIO === 'update')
+  scenarios.update = scenario(RATES.update, 'updateTask');
+if (SCENARIO === 'all' || SCENARIO === 'export')
+  scenarios.export = scenario(RATES.export, 'enqueueExport');
 
 /**
  * Guardrails, not targets: a run that crosses one of these is not a baseline.

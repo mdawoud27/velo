@@ -69,3 +69,6 @@ LICENSE
 
 # Config files
 tsconfig.json
+
+# Handlebars partials are not supported by the Glimmer parser
+*.hbs
