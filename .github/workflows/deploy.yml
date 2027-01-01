@@ -10,6 +10,7 @@ on:
 concurrency:
   group: image-${{ github.event.pull_request.base.ref }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   build-and-push:
