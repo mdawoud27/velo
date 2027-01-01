@@ -8,12 +8,9 @@
 
 closes #
 
-## PR Checklist
+## How this was verified
 
-Please check if your PR fulfills the following requirements:
-
-- [ ] Commit message follows the [conventional commit guidelines](https://www.conventionalcommits.org/en/v1.0.0/#summary)
-- [ ] Tests for the changes have been added (for bugfixes/features)
+<!-- What you ran, clicked or measured, and what you saw. -->
 
 ## PR Type
 

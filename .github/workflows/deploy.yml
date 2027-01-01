@@ -7,6 +7,9 @@ on:
       - main
     types:
       - closed
+concurrency:
+  group: image-${{ github.event.pull_request.base.ref }}
+  cancel-in-progress: false
 
 jobs:
   build-and-push:
@@ -109,7 +112,7 @@ jobs:
             --arg branch "${{ github.event.pull_request.base.ref }}" \
             --arg author "${{ github.event.pull_request.user.login }}" \
             --arg pr "${{ github.event.pull_request.html_url }}" \
-            '{content: "✅ **\($target) Version Updated Successfully**\n[View Deployment](\($url))\nRepository: `\($image)`\nVersion: `\($version)`\nBranch: `\($branch)`\nAuthor: \($author)\nPR: \($pr)"}')
+            '{content: "✅ **\($target) Image Pushed**\n[View Deployment](\($url))\nRepository: `\($image)`\nVersion: `\($version)`\nBranch: `\($branch)`\nAuthor: \($author)\nPR: \($pr)"}')
           curl -sf -X POST "$DISCORD_WEBHOOK" -H "Content-Type: application/json" -d "$PAYLOAD"
 
       - name: Notify Discord Failure
@@ -123,5 +126,5 @@ jobs:
             --arg branch "${{ github.event.pull_request.base.ref }}" \
             --arg author "${{ github.event.pull_request.user.login }}" \
             --arg pr "${{ github.event.pull_request.html_url }}" \
-            '{content: "❌ **\($target) Version Update Failed**\nReason: Docker build/push or Railway redeploy failed.\nRepository: `\($image)`\nBranch: `\($branch)`\nAuthor: \($author)\nPR: \($pr)"}')
+            '{content: "❌ **\($target) Image Build Failed**\nReason: Docker build or push failed.\nRepository: `\($image)`\nBranch: `\($branch)`\nAuthor: \($author)\nPR: \($pr)"}')
           curl -sf -X POST "$DISCORD_WEBHOOK" -H "Content-Type: application/json" -d "$PAYLOAD"

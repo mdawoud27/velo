@@ -38,7 +38,7 @@ import { validateConfig } from './config/config.validation';
 @Module({
   imports: [
     ServeStaticModule.forRoot({
-      rootPath: join(__dirname, '..', 'public'),
+      rootPath: join(process.cwd(), 'public'),
       exclude: ['/', '/index.html'],
     }),
     PrismaModule,
