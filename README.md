@@ -243,7 +243,7 @@ The API is now running at `http://localhost:3000`, with interactive docs at `htt
 | `pnpm test:cov`     | Run tests with coverage          |
 | `pnpm test:e2e`     | Run end-to-end tests             |
 | `pnpm db:deploy`    | Deploy database migrations       |
-| `pnpm db:create`    | Create new migration             |
+| `pnpm db:migrate`   | Create new migration             |
 | `pnpm db:generate`  | Generate Prisma client           |
 | `pnpm db:reset`     | Reset database                   |
 | `pnpm lint`         | Run ESLint with auto-fix         |

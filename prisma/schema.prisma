@@ -56,6 +56,8 @@ model Organization {
   stripeCustomerId       String?   @unique
   stripeSubscriptionId   String?   @unique
   stripeCurrentPeriodEnd DateTime?
+  // Highest Stripe event.created (seconds since epoch, as a timestamp) applied to this org.
+  // Webhook writes older than this value are skipped so late deliveries cannot regress state.
   stripeLastEventCreated DateTime?
   createdAt              DateTime  @default(now())
   updatedAt              DateTime  @updatedAt
@@ -183,9 +185,14 @@ model Task {
   watchers    TaskWatcher[]
   attachments Attachment[]
 
+  // Serves the project task list: equality on projectId and status, the soft-delete
+  // filter, then the createdAt order the list is paged in. Also serves queries that
+  // filter on projectId alone, while the standalone deletedAt index serves cleanup
+  // and admin queries that filter only on the soft-delete timestamp.
   @@index([projectId, status, deletedAt, createdAt(sort: Desc)])
   @@index([assigneeId])
   @@index([creatorId])
+  @@index([deletedAt])
   @@index([dueDate])
   @@index([parentTaskId])
 }
@@ -250,7 +257,9 @@ model ActivityLog {
 
   @@index([entityId, entityType])
   @@index([actorId])
+  // The activity list is filtered by orgId and paged in createdAt order.
   @@index([orgId, createdAt(sort: Desc)])
+  // Project-scoped activity list; its leading orgId is always part of the filter.
   @@index([orgId, projectId, createdAt(sort: Desc)])
 }
 
@@ -292,13 +301,20 @@ model StripeEvent {
   processedAt DateTime @default(now())
 }
 
+/// A realtime eviction that has to happen, written in the same transaction as the
+/// membership delete that makes it necessary. Enqueuing it afterwards, outside the
+/// transaction, meant a Redis failure left a removed member still subscribed to the
+/// room; the row survives that failure and the relay retries it on the next pass.
+/// `type` is the job type the relay enqueues and `payload` its job data.
 model EvictionOutbox {
   id        String               @id @default(uuid())
   type      String
   payload   Json
   status    EvictionOutboxStatus @default(PENDING)
+  /// Relay attempts, so a row that keeps failing is visible instead of silent.
   attempts  Int                  @default(0)
   lastError String?
+  /// When the current claim was taken; an older claim is takeable again.
   claimedAt DateTime?
   sentAt    DateTime?
   createdAt DateTime             @default(now())
@@ -308,15 +324,32 @@ model EvictionOutbox {
   @@index([status, claimedAt])
 }
 
+/// Durable record that a queued side effect (an email send, a report upload) has
+/// been claimed, so a retried or duplicated job does not perform it twice.
+/// The key is the dedupe identity: the job id for a retry of the same job, and a
+/// business identifier for a re-run that creates a new job. A claim is taken with
+/// a lease before the effect runs, so a worker that dies mid-effect does not block
+/// the key forever; an expired lease, or a released claim, can be taken over.
+/// `ownerToken` identifies the worker that holds the claim, so a worker resuming
+/// after a takeover cannot complete or release another worker's row.
+/// `result` keeps the outcome a skipped duplicate must still return (the export
+/// download URL), and is written only together with `state = DONE`.
 model SideEffectClaim {
   key          String               @id
   state        SideEffectClaimState @default(PENDING)
-  lockedUntil  DateTime?
-  ownerToken   String?
+  /// When the current owner's lease ends; null once the claim is done or released.
+  lockedUntil DateTime?
+  /// Ownership token of the worker that took the current lease.
+  ownerToken String?
+  /// Written in its own update immediately before the provider call. An expired claim
+  /// that carries it is never taken over: the call may have reached the provider.
   dispatchedAt DateTime?
   result       String?
-  projectId    String?
-  requesterId  String?
+  /// The request the claimed effect belongs to, recorded when the claim is taken. Queue
+  /// retention drops the job that carries the same identity, so a status poll after that
+  /// point can only be authorized from this row.
+  projectId String?
+  requesterId String?
   createdAt    DateTime             @default(now())
 
   @@index([createdAt])
@@ -364,15 +397,33 @@ enum Priority {
   URGENT
 }
 
+/// Whether an eviction still has to be enqueued. `PENDING` is waiting for a relay
+/// pass, `CLAIMED` is owned by one relay that is enqueueing it right now (the claim
+/// lease makes a row takeable again when that relay dies), and `SENT` means the queue
+/// accepted the job.
 enum EvictionOutboxStatus {
+  /// Waiting for a relay pass.
   PENDING
+  /// Owned by one relay while enqueueing; the claim lease makes it takeable again
+  /// when that relay dies.
   CLAIMED
+  /// The queue accepted the job.
   SENT
 }
 
+/// Whether a claim is in flight, finished, gave its work back, or left its outcome
+/// unknown. `PENDING` holds a lease (`lockedUntil`); `DONE` is terminal and is never
+/// taken over; `RELEASED` is claimable again by the next attempt; `UNCERTAIN` means
+/// an attempt may have performed the effect without recording an outcome, so it is
+/// never taken over and never reported as completed.
 enum SideEffectClaimState {
+  /// In flight under the lease stored in `lockedUntil`.
   PENDING
+  /// Terminal; this claim is never taken over.
   DONE
+  /// The worker gave up before dispatch, so another attempt may take the claim.
   RELEASED
+  /// The effect may have reached its provider without a recorded outcome. Never
+  /// take over or report this claim as completed automatically.
   UNCERTAIN
 }
