@@ -26,9 +26,6 @@ export class UserEntity implements User {
   githubId: string | null;
 
   @Exclude()
-  stripeCustomerId: string | null;
-
-  @Exclude()
   bannedAt: Date | null;
 
   @Exclude()

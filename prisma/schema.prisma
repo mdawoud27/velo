@@ -28,7 +28,6 @@ model User {
   bannedAt             DateTime?
   deletedAt            DateTime?
   notifPreferences     Json       @default("{}")
-  stripeCustomerId     String?    @unique
   createdAt            DateTime   @default(now())
   updatedAt            DateTime   @updatedAt
 
@@ -217,6 +216,7 @@ model Attachment {
   filename   String
   url        String
   size       Int
+  mimeType   String?
   taskId     String
   uploaderId String
   createdAt  DateTime @default(now())
@@ -277,6 +277,7 @@ model Notification {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId, isRead])
+  @@index([userId, createdAt(sort: Desc)])
 }
 
 model AuditLog {

@@ -579,6 +579,7 @@ export class TasksService {
         filename: file.originalname,
         url: result.secureUrl,
         size: file.size,
+        mimeType: file.mimetype,
         taskId: id,
         uploaderId,
       },
