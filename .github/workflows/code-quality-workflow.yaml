@@ -203,7 +203,7 @@ jobs:
         run: pnpm prisma migrate deploy
 
       - name: Check migrations and schema agree
-        run: pnpm prisma migrate diff --from-migrations prisma/migrations --to-schema=prisma/schema.prisma --exit-code
+        run: pnpm prisma migrate diff --from-config-datasource --to-schema=prisma/schema.prisma --exit-code
 
       - name: Run E2E Tests
         run: pnpm run test:e2e

@@ -2,30 +2,32 @@
 
 branch_regex="^(feat|fix|build|chore|refactor|docs|perf|test|style|ci)/([0-9]+/)?[a-z0-9]+(-[a-z0-9]+)*$"
 
-if ! pnpm run typecheck; then
-  echo "Type errors found."
-  echo "Run 'pnpm run typecheck' to see them."
-  exit 1
-fi
+pushing_branch=0
 
 while read local_ref local_sha remote_ref remote_sha; do
-  # nothing being pushed for this ref
   [ -z "$remote_ref" ] && continue
 
-  # skip tags
   case "$remote_ref" in
     refs/tags/*) continue ;;
-    refs/heads/*) branch="${remote_ref#refs/heads/}" ;;
+    refs/heads/*) branch="${remote_ref#refs/heads/}"; pushing_branch=1 ;;
     *) continue ;;
   esac
 
   if ! echo "$branch" | grep -Eq "$branch_regex"; then
     echo "Invalid branch name. Expected format: type/number?/feature-name"
-    echo "Allowed types: feat, fix, build, chore, refactor, docs, perf, test"
+    echo "Allowed types: feat, fix, build, chore, refactor, docs, perf, test, style, ci"
     echo "Example: feat/1/login-page"
     echo "Use 'git branch -m new-branch-name' to rename your branch and try again."
     exit 1
   fi
 done
+
+if [ "$pushing_branch" -eq 1 ]; then
+  if ! pnpm run typecheck; then
+    echo "Type errors found."
+    echo "Run 'pnpm run typecheck' to see them."
+    exit 1
+  fi
+fi
 
 exit 0
