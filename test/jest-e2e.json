@@ -13,7 +13,5 @@
     "^src/(.*)$": "<rootDir>/../src/$1",
     "^otplib$": "<rootDir>/../node_modules/otplib/dist/index.cjs"
   },
-  "transformIgnorePatterns": [
-    "node_modules/(?!.*(@scure|@otplib|@noble).*)"
-  ]
+  "transformIgnorePatterns": ["node_modules/(?!.*(@scure|@otplib|@noble).*)"]
 }
