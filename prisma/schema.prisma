@@ -56,8 +56,6 @@ model Organization {
   stripeCustomerId       String?   @unique
   stripeSubscriptionId   String?   @unique
   stripeCurrentPeriodEnd DateTime?
-  // Highest Stripe event.created (seconds since epoch, as a timestamp) applied to this org.
-  // Webhook writes older than this value are skipped so late deliveries cannot regress state.
   stripeLastEventCreated DateTime?
   createdAt              DateTime  @default(now())
   updatedAt              DateTime  @updatedAt
@@ -67,8 +65,6 @@ model Organization {
   teams        Team[]
   activityLogs ActivityLog[]
   invitations  OrgInvitation[]
-
-  @@index([deletedAt])
 }
 
 model OrgMember {
@@ -115,7 +111,7 @@ model Team {
   members  TeamMember[]
   projects Project[]
 
-  @@index([deletedAt])
+  @@index([orgId])
 }
 
 model TeamMember {
@@ -147,9 +143,6 @@ model Project {
   tasks        Task[]
   activityLogs ActivityLog[]
 
-  @@index([teamId])
-  @@index([status])
-  @@index([deletedAt])
   @@index([teamId, deletedAt, status])
 }
 
@@ -190,14 +183,9 @@ model Task {
   watchers    TaskWatcher[]
   attachments Attachment[]
 
-  // Serves the project task list: equality on projectId and status, the soft-delete
-  // filter, then the createdAt order the list is paged in. Also serves every query
-  // that filters on projectId alone, which is why there is no separate projectId index.
   @@index([projectId, status, deletedAt, createdAt(sort: Desc)])
   @@index([assigneeId])
   @@index([creatorId])
-  @@index([status])
-  @@index([deletedAt])
   @@index([dueDate])
   @@index([parentTaskId])
 }
@@ -215,8 +203,6 @@ model Comment {
   author User @relation(fields: [authorId], references: [id])
 
   @@index([taskId])
-  @@index([authorId])
-  @@index([deletedAt])
 }
 
 model Attachment {
@@ -264,10 +250,7 @@ model ActivityLog {
 
   @@index([entityId, entityType])
   @@index([actorId])
-  // The activity list is always filtered by orgId and paged in createdAt order.
   @@index([orgId, createdAt(sort: Desc)])
-  // The project-scoped variant of the same list; it also serves the projectId
-  // filter on its own, so no separate projectId index is kept.
   @@index([orgId, projectId, createdAt(sort: Desc)])
 }
 
@@ -285,7 +268,6 @@ model Notification {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId, isRead])
-  @@index([userId])
 }
 
 model AuditLog {
@@ -301,12 +283,44 @@ model AuditLog {
 
   @@index([actorId])
   @@index([targetType, targetId])
+  @@index([createdAt])
 }
 
 model StripeEvent {
   id          String   @id // Stripe event ID (evt_xxx)
   type        String
   processedAt DateTime @default(now())
+}
+
+model EvictionOutbox {
+  id        String               @id @default(uuid())
+  type      String
+  payload   Json
+  status    EvictionOutboxStatus @default(PENDING)
+  attempts  Int                  @default(0)
+  lastError String?
+  claimedAt DateTime?
+  sentAt    DateTime?
+  createdAt DateTime             @default(now())
+  updatedAt DateTime             @updatedAt
+
+  @@index([status, createdAt])
+  @@index([status, claimedAt])
+}
+
+model SideEffectClaim {
+  key          String               @id
+  state        SideEffectClaimState @default(PENDING)
+  lockedUntil  DateTime?
+  ownerToken   String?
+  dispatchedAt DateTime?
+  result       String?
+  projectId    String?
+  requesterId  String?
+  createdAt    DateTime             @default(now())
+
+  @@index([createdAt])
+  @@index([state, lockedUntil])
 }
 
 enum SystemRole {
@@ -350,79 +364,15 @@ enum Priority {
   URGENT
 }
 
-/// Whether an eviction still has to be enqueued. `PENDING` is waiting for a relay
-/// pass, `CLAIMED` is owned by one relay that is enqueueing it right now (the claim
-/// lease makes a row takeable again when that relay dies), and `SENT` means the queue
-/// accepted the job.
 enum EvictionOutboxStatus {
   PENDING
   CLAIMED
   SENT
 }
 
-/// A realtime eviction that has to happen, written in the same transaction as the
-/// membership delete that makes it necessary. Enqueuing it afterwards, outside the
-/// transaction, meant a Redis failure left a removed member still subscribed to the
-/// room; the row survives that failure and the relay retries it on the next pass.
-/// `type` is the job type the relay enqueues and `payload` its job data.
-model EvictionOutbox {
-  id        String               @id @default(uuid())
-  type      String
-  payload   Json
-  status    EvictionOutboxStatus @default(PENDING)
-  /// Relay attempts, so a row that keeps failing is visible instead of silent.
-  attempts  Int                  @default(0)
-  lastError String?
-  /// When the current claim was taken; an older claim is takeable again.
-  claimedAt DateTime?
-  sentAt    DateTime?
-  createdAt DateTime             @default(now())
-  updatedAt DateTime             @updatedAt
-
-  @@index([status, createdAt])
-  @@index([status, claimedAt])
-}
-
-/// Whether a claim is in flight, finished, gave its work back, or left its outcome
-/// unknown. `PENDING` holds a lease (`lockedUntil`); `DONE` is terminal and is never
-/// taken over; `RELEASED` is claimable again by the next attempt; `UNCERTAIN` means
-/// an attempt may have performed the effect without recording an outcome, so it is
-/// never taken over and never reported as completed.
 enum SideEffectClaimState {
   PENDING
   DONE
   RELEASED
   UNCERTAIN
-}
-
-/// Durable record that a queued side effect (an email send, a report upload) has
-/// been claimed, so a retried or duplicated job does not perform it twice.
-/// The key is the dedupe identity: the job id for a retry of the same job, and a
-/// business identifier for a re-run that creates a new job. A claim is taken with
-/// a lease before the effect runs, so a worker that dies mid-effect does not block
-/// the key forever; an expired lease, or a released claim, can be taken over.
-/// `ownerToken` identifies the worker that holds the claim, so a worker resuming
-/// after a takeover cannot complete or release another worker's row.
-/// `result` keeps the outcome a skipped duplicate must still return (the export
-/// download URL), and is written only together with `state = DONE`.
-model SideEffectClaim {
-  key         String              @id
-  state       SideEffectClaimState @default(PENDING)
-  /// When the current owner's lease ends; null once the claim is done or released.
-  lockedUntil DateTime?
-  /// Ownership token of the worker that took the current lease.
-  ownerToken   String?
-  /// Written in its own update immediately before the provider call. An expired claim
-  /// that carries it is never taken over: the call may have reached the provider.
-  dispatchedAt DateTime?
-  result       String?
-  /// The request the claimed effect belongs to, recorded when the claim is taken. Queue
-  /// retention drops the job that carries the same identity, so a status poll after that
-  /// point can only be authorized from this row.
-  projectId    String?
-  requesterId  String?
-  createdAt   DateTime            @default(now())
-
-  @@index([createdAt])
-  @@index([state, lockedUntil])
 }
