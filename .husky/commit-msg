@@ -1,7 +1,7 @@
 #!/bin/sh
 
 commit_message_file=$1
-commit_message=$(cat "$commit_message_file")
+commit_message=$(head -n1 "$commit_message_file")
 
 # Conventional commit pattern: type(scope?): description
 conventional_regex="^(feat|fix|docs|build|style|refactor|perf|test|chore|ci)(\([a-z0-9_-]+\))?: .+"

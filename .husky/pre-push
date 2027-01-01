@@ -1,6 +1,12 @@
 #!/bin/sh
 
-branch_regex="^(feat|fix|build|chore|refactor|docs|perf|test)/([0-9]+/)?[a-z0-9]+(-[a-z0-9]+)*$"
+branch_regex="^(feat|fix|build|chore|refactor|docs|perf|test|style|ci)/([0-9]+/)?[a-z0-9]+(-[a-z0-9]+)*$"
+
+if ! pnpm run typecheck; then
+  echo "Type errors found."
+  echo "Run 'pnpm run typecheck' to see them."
+  exit 1
+fi
 
 while read local_ref local_sha remote_ref remote_sha; do
   # nothing being pushed for this ref
