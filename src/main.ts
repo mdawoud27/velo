@@ -7,12 +7,10 @@ import {
   UnprocessableEntityException,
   ValidationPipe,
 } from '@nestjs/common';
-import session from 'express-session';
 import helmet from 'helmet';
 import { requestIdMiddleware } from './common/middlewares';
-import { RedisService } from './redis/redis.service';
-import { RedisSessionStore } from './common/session/redis-session.store';
 import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
+import { ConfigService } from '@nestjs/config';
 
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
@@ -20,45 +18,21 @@ async function bootstrap() {
     bufferLogs: true,
   });
 
-  // app.use('/api/v1/billing/webhook', express.raw({ type: 'application/json' }));
-  // app.use(express.json());
+  const configService = app.get(ConfigService);
 
-  const isProduction = process.env.NODE_ENV === 'production';
+  const isProduction = configService.get<string>('NODE_ENV') === 'production';
 
   if (isProduction) {
     app.set('trust proxy', 1);
   }
 
-  const sessionSecret = process.env.SESSION_SECRET?.trim();
-  if (!sessionSecret) {
-    throw new Error('SESSION_SECRET must be set');
-  }
-
-  const redisService = app.get(RedisService);
-  const store = new RedisSessionStore(redisService);
-
   app.use(requestIdMiddleware);
-  app.use(
-    session({
-      name: 'app.sid',
-      store,
-      secret: sessionSecret,
-      resave: false,
-      saveUninitialized: false,
-      cookie: {
-        httpOnly: true,
-        secure: isProduction,
-        sameSite: 'lax',
-        maxAge: 10 * 60 * 1000,
-      },
-    }),
-  );
 
   app.useLogger(app.get(Logger));
 
   app.use(helmet());
   app.enableCors({
-    origin: process.env.FRONTEND_URL ?? 'http://localhost:3000',
+    origin: configService.get<string>('FRONTEND_URL') ?? 'http://localhost:3000',
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   });
@@ -135,7 +109,8 @@ async function bootstrap() {
     jsonDocumentUrl: 'api-docs/json',
   });
 
-  await app.listen(process.env.PORT ?? 3000);
+  const port = Number(configService.get<string>('PORT') ?? 3000);
+  await app.listen(port);
 }
 
 void bootstrap();

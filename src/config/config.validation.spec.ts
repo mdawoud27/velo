@@ -5,7 +5,7 @@ function validConfig(): Record<string, string> {
   return {
     DATABASE_URL: 'postgresql://user:pass@localhost:5432/velo',
     REDIS_URL: 'redis://localhost:6379',
-    SESSION_SECRET: 'session-secret',
+    // SESSION_SECRET: 'session-secret',
     JWT_ACCESS_SECRET: 'access-secret',
     JWT_ACCESS_EXPIRES_IN: '15m',
     JWT_REFRESH_SECRET: 'refresh-secret',
@@ -39,9 +39,10 @@ describe('validateConfig', () => {
       JWT_ACCESS_EXPIRES_IN: 'private-duration-value',
       PORT: 'private-port-value',
     };
-    delete config.SESSION_SECRET;
 
-    expect(() => validateConfig(config)).toThrow(/SESSION_SECRET is required/);
+    delete config.GROQ_API_KEY;
+
+    expect(() => validateConfig(config)).toThrow(/GROQ_API_KEY is required/);
     try {
       validateConfig(config);
     } catch (error) {
@@ -67,16 +68,16 @@ describe('validateConfig', () => {
   });
 
   it('fails ConfigModule initialization before the app can become ready', async () => {
-    const previousSecret = process.env.SESSION_SECRET;
-    delete process.env.SESSION_SECRET;
+    const previousKey = process.env.JWT_2FA_CHALLENGE_SECRET;
+    delete process.env.JWT_2FA_CHALLENGE_SECRET;
 
     try {
       await expect(
         ConfigModule.forRoot({ ignoreEnvFile: true, validate: validateConfig }),
-      ).rejects.toThrow(/SESSION_SECRET is required/);
+      ).rejects.toThrow(/JWT_2FA_CHALLENGE_SECRET is required/);
     } finally {
-      if (previousSecret === undefined) delete process.env.SESSION_SECRET;
-      else process.env.SESSION_SECRET = previousSecret;
+      if (previousKey === undefined) delete process.env.JWT_2FA_CHALLENGE_SECRET;
+      else process.env.JWT_2FA_CHALLENGE_SECRET = previousKey;
     }
   });
 });
