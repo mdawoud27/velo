@@ -40,6 +40,19 @@ describe('Error envelope (e2e)', () => {
     expect(typeof res.body.timestamp).toBe('string');
   });
 
+  it('keeps the status of a request error that is not an HttpException', async () => {
+    const res = await request(app.getHttpServer())
+      .post('/api/v1/auth/forgot-password')
+      .set('Content-Type', 'application/json')
+      .send(JSON.stringify({ email: 'nobody@example.com', pad: 'x'.repeat(300_000) }))
+      .expect(413);
+
+    expect(Object.keys(res.body).sort()).toEqual(['error', 'success', 'timestamp']);
+    expect(res.body.success).toBe(false);
+    expect(res.body.error.code).toBe('PAYLOAD_TOO_LARGE');
+    expect(typeof res.body.timestamp).toBe('string');
+  });
+
   it('wraps an error that is not an HttpException', async () => {
     jest
       .spyOn(app.get(AuthService), 'forgotPassword')
