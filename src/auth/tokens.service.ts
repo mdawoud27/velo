@@ -49,7 +49,7 @@ export class TokensService {
     const accessToken = this.jwtService.sign(payload);
     const refreshToken = this.jwtService.sign(payload, {
       secret: this.config.getOrThrow('JWT_REFRESH_SECRET'),
-      expiresIn: this.config.getOrThrow('JWT_REFRESH_EXPIRES_IN'),
+      expiresIn: parseDurationToSeconds(this.config.getOrThrow<string>('JWT_REFRESH_EXPIRES_IN')),
     });
 
     await this.storeRefreshToken(user.id, refreshToken);
