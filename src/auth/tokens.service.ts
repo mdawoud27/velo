@@ -129,7 +129,9 @@ export class TokensService {
       { sub: userId, purpose: '2fa_challenge' },
       {
         secret: this.config.getOrThrow<string>('JWT_2FA_CHALLENGE_SECRET'),
-        expiresIn: '5m',
+        expiresIn: parseDurationToSeconds(
+          this.config.getOrThrow<string>('JWT_2FA_CHALLENGE_EXPIRES_IN'),
+        ),
       },
     );
   }
