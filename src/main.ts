@@ -10,6 +10,7 @@ import {
 import helmet from 'helmet';
 import { requestIdMiddleware } from './common/middlewares';
 import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
+import { ConfigService } from '@nestjs/config';
 
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
@@ -17,7 +18,9 @@ async function bootstrap() {
     bufferLogs: true,
   });
 
-  const isProduction = process.env.NODE_ENV === 'production';
+  const configService = app.get(ConfigService);
+
+  const isProduction = configService.get<string>('NODE_ENV') === 'production';
 
   if (isProduction) {
     app.set('trust proxy', 1);
@@ -29,7 +32,7 @@ async function bootstrap() {
 
   app.use(helmet());
   app.enableCors({
-    origin: process.env.FRONTEND_URL ?? 'http://localhost:3000',
+    origin: configService.get<string>('FRONTEND_URL') ?? 'http://localhost:3000',
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   });
@@ -106,7 +109,8 @@ async function bootstrap() {
     jsonDocumentUrl: 'api-docs/json',
   });
 
-  await app.listen(process.env.PORT ?? 3000);
+  const port = Number(configService.get<string>('PORT') ?? 3000);
+  await app.listen(port);
 }
 
 void bootstrap();
