@@ -73,13 +73,31 @@ describe('HttpResponseFilter', () => {
     expect(res.json.mock.calls[0][0].error.code).toBe('CONFLICT');
   });
 
-  it('maps an unmapped status to INTERNAL_SERVER_ERROR', () => {
+  it('maps the statuses added with the error envelope change', () => {
+    const cases: [number, string][] = [
+      [HttpStatus.PAYLOAD_TOO_LARGE, 'PAYLOAD_TOO_LARGE'],
+      [HttpStatus.METHOD_NOT_ALLOWED, 'METHOD_NOT_ALLOWED'],
+      [HttpStatus.UNSUPPORTED_MEDIA_TYPE, 'UNSUPPORTED_MEDIA_TYPE'],
+      [HttpStatus.SERVICE_UNAVAILABLE, 'SERVICE_UNAVAILABLE'],
+    ];
+
+    for (const [status, code] of cases) {
+      const res = makeResponse();
+
+      filter.catch(new HttpException('Error', status), makeHost(res));
+
+      expect(res.json.mock.calls[0][0].error.code).toBe(code);
+    }
+  });
+
+  it('falls back to HTTP_ERROR for a status that has no mapping', () => {
     const res = makeResponse();
-    const exception = new HttpException('Something went wrong', 503);
+    // 418 is deliberately absent from STATUS_CODE_MAP, so it stays a true fallback case.
+    const exception = new HttpException('Something went wrong', HttpStatus.I_AM_A_TEAPOT);
 
     filter.catch(exception, makeHost(res));
 
-    expect(res.json.mock.calls[0][0].error.code).toBe('INTERNAL_SERVER_ERROR');
+    expect(res.json.mock.calls[0][0].error.code).toBe('HTTP_ERROR');
   });
 
   it('passes through exceptions that already have a nested error object', () => {

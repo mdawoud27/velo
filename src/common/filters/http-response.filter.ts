@@ -19,11 +19,14 @@ export class HttpResponseFilter implements ExceptionFilter {
       typeof exceptionResponse === 'object' &&
       exceptionResponse !== null &&
       'error' in exceptionResponse &&
-      typeof (exceptionResponse as Record<string, unknown>).error === 'object'
+      typeof (exceptionResponse as Record<string, unknown>).error === 'object' &&
+      (exceptionResponse as Record<string, unknown>).error !== null
     ) {
-      return response
-        .status(status)
-        .json({ ...(exceptionResponse as Record<string, unknown>), timestamp });
+      return response.status(status).json({
+        success: false,
+        ...(exceptionResponse as Record<string, unknown>),
+        timestamp,
+      });
     }
 
     const rawMessage =
@@ -34,7 +37,7 @@ export class HttpResponseFilter implements ExceptionFilter {
     response.status(status).json({
       success: false,
       error: {
-        code: STATUS_CODE_MAP[status] ?? 'INTERNAL_SERVER_ERROR',
+        code: STATUS_CODE_MAP[status] ?? 'HTTP_ERROR',
         message: typeof rawMessage === 'string' ? rawMessage : 'An error occurred',
       },
       timestamp,

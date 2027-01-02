@@ -44,7 +44,7 @@ export class PrismaExceptionFilter implements ExceptionFilter {
         code: mapped.code,
         message: mapped.message,
       },
-      timestamp: new Date().toISOString(),
+      timestamp: new Date().toLocaleString('en-US', { dateStyle: 'full', timeStyle: 'long' }),
     });
   }
 }
