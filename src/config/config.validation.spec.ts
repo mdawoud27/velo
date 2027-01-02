@@ -11,6 +11,7 @@ function validConfig(): Record<string, string> {
     JWT_REFRESH_SECRET: 'refresh-secret',
     JWT_REFRESH_EXPIRES_IN: '7d',
     JWT_2FA_CHALLENGE_SECRET: 'challenge-secret',
+    JWT_2FA_CHALLENGE_EXPIRES_IN: '5m',
     FRONTEND_URL: 'https://app.example.com',
     STRIPE_SECRET_KEY: 'sk_test_secret',
     STRIPE_WEBHOOK_SECRET: 'whsec_secret',

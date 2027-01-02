@@ -49,7 +49,7 @@ export class TokensService {
     const accessToken = this.jwtService.sign(payload);
     const refreshToken = this.jwtService.sign(payload, {
       secret: this.config.getOrThrow('JWT_REFRESH_SECRET'),
-      expiresIn: this.config.getOrThrow('JWT_REFRESH_EXPIRES_IN'),
+      expiresIn: parseDurationToSeconds(this.config.getOrThrow<string>('JWT_REFRESH_EXPIRES_IN')),
     });
 
     await this.storeRefreshToken(user.id, refreshToken);
@@ -129,7 +129,9 @@ export class TokensService {
       { sub: userId, purpose: '2fa_challenge' },
       {
         secret: this.config.getOrThrow<string>('JWT_2FA_CHALLENGE_SECRET'),
-        expiresIn: '5m',
+        expiresIn: parseDurationToSeconds(
+          this.config.getOrThrow<string>('JWT_2FA_CHALLENGE_EXPIRES_IN'),
+        ),
       },
     );
   }
