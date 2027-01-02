@@ -9,18 +9,22 @@ import { join } from 'path';
 @Public()
 @Controller()
 export class AppController {
-  @Get()
-  serveRoot(@Res() res: Response) {
+  private readonly indexHtml: string;
+
+  constructor() {
     const { version } = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf8')) as {
       version: string;
     };
 
-    const html = readFileSync(join(process.cwd(), 'public', 'index.html'), 'utf8').replace(
+    this.indexHtml = readFileSync(join(process.cwd(), 'public', 'index.html'), 'utf8').replace(
       '{{VERSION}}',
       version,
     );
+  }
 
+  @Get()
+  serveRoot(@Res() res: Response) {
     res.setHeader('Content-Type', 'text/html');
-    res.send(html);
+    res.send(this.indexHtml);
   }
 }
