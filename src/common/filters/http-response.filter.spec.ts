@@ -98,15 +98,14 @@ describe('HttpResponseFilter', () => {
     expect(body.timestamp).toBeDefined();
   });
 
-  it('includes an ISO timestamp in every response', () => {
+  it('includes a human-readable timestamp in every response', () => {
     const res = makeResponse();
     const exception = new HttpException('Error', HttpStatus.BAD_REQUEST);
 
     filter.catch(exception, makeHost(res));
 
     const { timestamp } = res.json.mock.calls[0][0];
-    expect(typeof timestamp).toBe('string');
-    expect(timestamp.length).toBeGreaterThan(0);
+    expect(timestamp).toMatch(/ at /);
   });
 
   it('uses "An error occurred" fallback when the message is not a string', () => {

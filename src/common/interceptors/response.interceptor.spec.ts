@@ -104,13 +104,12 @@ describe('ResponseInterceptor', () => {
     });
   });
 
-  it('always includes a non-empty timestamp string', (done) => {
+  it('always includes a human-readable timestamp', (done) => {
     const interceptor = makeInterceptor();
     const ctx = { getHandler: jest.fn(), getClass: jest.fn() } as unknown as ExecutionContext;
 
     interceptor.intercept(ctx, makeHandler('hello')).subscribe((result) => {
-      expect(typeof (result as any).timestamp).toBe('string');
-      expect((result as any).timestamp.length).toBeGreaterThan(0);
+      expect((result as any).timestamp).toMatch(/ at /);
       done();
     });
   });
