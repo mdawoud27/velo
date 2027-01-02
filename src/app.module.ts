@@ -8,7 +8,6 @@ import { QueueModule } from './queue/queue.module';
 import { MailModule } from './mail/mail.module';
 import { AuthModule } from './auth/auth.module';
 import { AppController } from './app.controller';
-import { AppService } from './app.service';
 import { APP_FILTER, APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
 import { BanGuard, JwtAuthGuard, RolesGuard } from './auth/guards';
 import { OAuthModule } from './auth/oauth/oauth.module';
@@ -76,7 +75,6 @@ import { validateConfig } from './config/config.validation';
   ],
   controllers: [AppController],
   providers: [
-    AppService,
     { provide: APP_GUARD, useClass: JwtAuthGuard },
     { provide: APP_GUARD, useClass: BanGuard },
     { provide: APP_GUARD, useClass: RolesGuard },

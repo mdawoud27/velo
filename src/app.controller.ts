@@ -1,5 +1,4 @@
 import { Controller, Get, Res } from '@nestjs/common';
-import { AppService } from './app.service';
 import { Public } from './auth/decorators';
 import { ApiTags } from '@nestjs/swagger';
 import type { Response } from 'express';
@@ -10,13 +9,6 @@ import { join } from 'path';
 @Public()
 @Controller()
 export class AppController {
-  constructor(private readonly appService: AppService) {}
-
-  // @Get()
-  // getHello(): string {
-  //   return this.appService.getHello();
-  // }
-
   @Get()
   serveRoot(@Res() res: Response) {
     const { version } = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf8')) as {
