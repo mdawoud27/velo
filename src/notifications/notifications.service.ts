@@ -40,7 +40,7 @@ export class NotificationsService {
         where,
         skip: (dto.page - 1) * dto.limit,
         take: dto.limit,
-        orderBy: { createdAt: 'desc' },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       }),
       this.prisma.notification.count({ where }),
     ]);
