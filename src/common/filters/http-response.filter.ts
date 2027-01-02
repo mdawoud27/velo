@@ -8,7 +8,10 @@ export class HttpResponseFilter implements ExceptionFilter {
     const ctx = host.switchToHttp();
     const response = ctx.getResponse<Response>();
     const status = exception.getStatus();
-    const timestamp = new Date().toISOString();
+    const timestamp = new Date().toLocaleString('en-US', {
+      dateStyle: 'full',
+      timeStyle: 'long',
+    });
 
     const exceptionResponse = exception.getResponse();
 
