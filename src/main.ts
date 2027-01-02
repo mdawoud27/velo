@@ -7,11 +7,8 @@ import {
   UnprocessableEntityException,
   ValidationPipe,
 } from '@nestjs/common';
-import session from 'express-session';
 import helmet from 'helmet';
 import { requestIdMiddleware } from './common/middlewares';
-import { RedisService } from './redis/redis.service';
-import { RedisSessionStore } from './common/session/redis-session.store';
 import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
 
 async function bootstrap() {
@@ -26,30 +23,7 @@ async function bootstrap() {
     app.set('trust proxy', 1);
   }
 
-  const sessionSecret = process.env.SESSION_SECRET?.trim();
-  if (!sessionSecret) {
-    throw new Error('SESSION_SECRET must be set');
-  }
-
-  const redisService = app.get(RedisService);
-  const store = new RedisSessionStore(redisService);
-
   app.use(requestIdMiddleware);
-  app.use(
-    session({
-      name: 'app.sid',
-      store,
-      secret: sessionSecret,
-      resave: false,
-      saveUninitialized: false,
-      cookie: {
-        httpOnly: true,
-        secure: isProduction,
-        sameSite: 'lax',
-        maxAge: 10 * 60 * 1000,
-      },
-    }),
-  );
 
   app.useLogger(app.get(Logger));
 

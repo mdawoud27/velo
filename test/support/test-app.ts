@@ -8,10 +8,7 @@ import {
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { AppModule } from 'src/app.module';
-import session from 'express-session';
 import { requestIdMiddleware } from 'src/common/middlewares';
-import { RedisService } from 'src/redis/redis.service';
-import { RedisSessionStore } from 'src/common/session/redis-session.store';
 import { EmailProcessor, ExportProcessor, RealtimeEvictionProcessor } from 'src/queue/processors';
 import {
   BillingScheduler,
@@ -124,26 +121,7 @@ export async function createTestApp(
 
   const app = moduleFixture.createNestApplication(options);
 
-  const redisService = app.get(RedisService);
-  const store = new RedisSessionStore(redisService);
-
   app.use(requestIdMiddleware);
-  app.use(
-    session({
-      name: 'app.sid',
-      store,
-      secret: process.env.SESSION_SECRET ?? 'test-session-secret-at-least-32-chars-long',
-      resave: false,
-      saveUninitialized: false,
-      cookie: {
-        httpOnly: true,
-        secure: process.env.NODE_ENV !== 'test',
-        sameSite: 'lax',
-        maxAge: 10 * 60 * 1000,
-      },
-    }),
-  );
-
   app.setGlobalPrefix('api/v1', {
     exclude: ['', 'health', 'health/live'],
   });
