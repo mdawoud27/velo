@@ -13,7 +13,11 @@ import { BanGuard, JwtAuthGuard, RolesGuard } from './auth/guards';
 import { OAuthModule } from './auth/oauth/oauth.module';
 import { UsersModule } from './users/users.module';
 import { ResponseInterceptor } from './common/interceptors';
-import { HttpResponseFilter, PrismaExceptionFilter } from './common/filters';
+import {
+  HttpResponseFilter,
+  PrismaExceptionFilter,
+  UnhandledExceptionFilter,
+} from './common/filters';
 import { OrganizationsModule } from './organizations/organizations.module';
 import { TeamsModule } from './teams/teams.module';
 import { ProjectsModule } from './projects/projects.module';
@@ -80,6 +84,7 @@ import { validateConfig } from './config/config.validation';
     { provide: APP_GUARD, useClass: BanGuard },
     { provide: APP_GUARD, useClass: RolesGuard },
     { provide: APP_INTERCEPTOR, useClass: ResponseInterceptor },
+    { provide: APP_FILTER, useClass: UnhandledExceptionFilter },
     { provide: APP_FILTER, useClass: HttpResponseFilter },
     { provide: APP_FILTER, useClass: PrismaExceptionFilter },
   ],
